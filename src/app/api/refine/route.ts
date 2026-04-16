@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
-const REFINE_SERVICE = process.env.REFINE_SERVICE_URL || "http://192.168.10.83:3000";
+const REFINE_SERVICE = process.env.REFINE_SERVICE_URL || "http://localhost:3001";
 
 // POST /api/refine  → proxy to refine service batch submit
 export async function POST(req: NextRequest) {
