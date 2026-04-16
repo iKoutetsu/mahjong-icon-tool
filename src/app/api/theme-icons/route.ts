@@ -5,7 +5,6 @@ import { getGeminiModel, getOpenAICompatibleClient } from "@/lib/openai-client";
 import {
   buildThemeIconPrompt,
   FIXED_NANO_REFERENCE_PATH,
-  MAHJONG_REFERENCE_PATH,
   getSheetAspectRatio,
 } from "@/app/merge-studio/theme-icon-prompts";
 
@@ -22,10 +21,7 @@ const GENERATED_DIR = path.join(process.cwd(), "generated");
 const ELEMENTS_PER_IMAGE = 9;
 
 const REF_IMAGE_DIR = path.join(process.cwd(), "ref-images");
-const REF_IMAGE_FILES: Record<number, string> = {
-  1: path.basename(MAHJONG_REFERENCE_PATH),
-  2: path.basename(FIXED_NANO_REFERENCE_PATH),
-};
+const FIXED_REF_IMAGE_FILE = path.basename(FIXED_NANO_REFERENCE_PATH);
 
 const refImageCache: Record<number, Buffer> = {};
 
@@ -71,7 +67,7 @@ function decodeReferenceDataUrl(dataUrl: string) {
 
 async function getRefImage(style: number = 1): Promise<Buffer> {
   if (refImageCache[style]) return refImageCache[style];
-  const filename = REF_IMAGE_FILES[style] || REF_IMAGE_FILES[1];
+  const filename = FIXED_REF_IMAGE_FILE;
   const filePath = path.join(REF_IMAGE_DIR, filename);
   try {
     await access(filePath);
@@ -79,16 +75,15 @@ async function getRefImage(style: number = 1): Promise<Buffer> {
     throw new Error(`Nano-Pro 固定垫图不存在: ${filePath}，请将图片放到 ref-images/${filename}`);
   }
   refImageCache[style] = await readFile(filePath);
-  console.log(`[getRefImage] 已加载风格${style}参考图: ${filename} (${refImageCache[style].length} bytes)`);
+  console.log(`[getRefImage] 已加载固定垫图: ${filename} (${refImageCache[style].length} bytes)`);
   return refImageCache[style];
 }
 
 async function getReferenceImageInput(style: number = 1) {
-  const filename = REF_IMAGE_FILES[style] || REF_IMAGE_FILES[1];
   return {
     buffer: await getRefImage(style),
     mime: "image/png",
-    filename,
+    filename: FIXED_REF_IMAGE_FILE,
   };
 }
 
@@ -289,16 +284,9 @@ async function pollTask(
   const maxPolls = Math.floor(timeoutMs / interval);
   let pollCount = 0;
 
-  let consecutiveErrors = 0;
   while (Date.now() - start < timeoutMs) {
     const res = await fetch(`${IMAGE_SERVICE}/api/tasks/${taskId}`, { headers, cache: "no-store" });
-    if (!res.ok) {
-      consecutiveErrors++;
-      if (consecutiveErrors > 10) throw new Error(`查询任务状态失败: ${res.status}`);
-      await new Promise((r) => setTimeout(r, interval));
-      continue;
-    }
-    consecutiveErrors = 0;
+    if (!res.ok) throw new Error(`查询任务状态失败: ${res.status}`);
     const d = (await res.json()) as PollResult;
 
     pollCount++;
@@ -495,8 +483,7 @@ export async function POST(req: NextRequest) {
         }
 
         const useRawPrompt = rawPrompt.trim().length > 0;
-        const primaryStyle = activeStyles[0] ?? 1;
-        const firstPrompt = useRawPrompt ? rawPrompt.trim() : buildThemeIconPrompt(normalizedTheme, elementBatches[0], extraPrompt, primaryStyle);
+        const firstPrompt = useRawPrompt ? rawPrompt.trim() : buildThemeIconPrompt(normalizedTheme, elementBatches[0], extraPrompt);
 
         send("progress", {
           percent: 30,
@@ -520,7 +507,7 @@ export async function POST(req: NextRequest) {
           for (let i = 0; i < imageCount; i++) {
             const idx = slotIdx;
             const batch = elementBatches[slotIdx];
-            const imgPrompt = useRawPrompt ? rawPrompt.trim() : buildThemeIconPrompt(normalizedTheme, batch, extraPrompt, style);
+            const imgPrompt = useRawPrompt ? rawPrompt.trim() : buildThemeIconPrompt(normalizedTheme, batch, extraPrompt);
             slotIdx++;
 
             const slotMin = 45;
