@@ -1,0 +1,2245 @@
+"use client";
+
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import JSZip from "jszip";
+import { ApiKeySetting } from "@/components/ApiKeySetting";
+
+type GenerationResult = {
+  theme: string;
+  elements: string[];
+  prompt: string;
+  imageUrl: string;
+  downloadUrl: string;
+  imageUrls?: string[];
+  cutoutUrls?: string[];
+  warning?: string;
+};
+
+type HistoryItem = GenerationResult & { id: string; createdAt: number };
+
+const API_KEY_STORAGE = "design-ref-studio-apikey";
+const DAVINCI_API_KEY_STORAGE = "design-ref-studio-davinci-apikey";
+const THEME_STORAGE = "theme-icon-generator-theme";
+const HISTORY_STORAGE = "theme-icon-generator-history";
+const PREV_ELEMENTS_STORAGE = "theme-icon-generator-prev-elements";
+const MAX_HISTORY = 50;
+
+const COUNT_OPTIONS = [1, 2, 3, 4] as const;
+const STYLE_OPTIONS = [
+  { id: 1, name: "节日麻将风格", hint: "麻将牌底 + 图标嵌入" },
+  { id: 2, name: "合成物风格", hint: "直接展示图标" },
+] as const;
+
+function loadHistory(): HistoryItem[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const r = localStorage.getItem(HISTORY_STORAGE);
+    if (r) return JSON.parse(r);
+  } catch {}
+  return [];
+}
+function saveHistory(items: HistoryItem[]) {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(HISTORY_STORAGE, JSON.stringify(items.slice(0, MAX_HISTORY)));
+  } catch {}
+}
+
+function loadPrevElements(): Record<string, string[]> {
+  if (typeof window === "undefined") return {};
+  try {
+    const r = localStorage.getItem(PREV_ELEMENTS_STORAGE);
+    if (r) return JSON.parse(r);
+  } catch {}
+  return {};
+}
+function savePrevElements(data: Record<string, string[]>) {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(PREV_ELEMENTS_STORAGE, JSON.stringify(data));
+  } catch {}
+}
+
+type DraftSnapshot = { images: string[]; ts: number; label: string; tileTypes?: ("normal" | "gold")[] };
+
+// IndexedDB helpers for draft history (localStorage can't hold base64 images)
+const IDB_NAME = "design-ref-studio";
+const IDB_STORE = "draft-history";
+const IDB_KEY = "snapshots";
+
+function openIDB(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore(IDB_STORE); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function loadDraftHistoryAsync(): Promise<DraftSnapshot[]> {
+  if (typeof window === "undefined") return [];
+  try {
+    const db = await openIDB();
+    return new Promise((resolve) => {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+      req.onsuccess = () => resolve(req.result ?? []);
+      req.onerror = () => resolve([]);
+    });
+  } catch { return []; }
+}
+
+async function saveDraftHistoryAsync(items: DraftSnapshot[]) {
+  if (typeof window === "undefined") return;
+  try {
+    const db = await openIDB();
+    const tx = db.transaction(IDB_STORE, "readwrite");
+    tx.objectStore(IDB_STORE).put(items.slice(0, 20), IDB_KEY);
+  } catch (e) { console.warn("saveDraftHistory failed:", e); }
+}
+
+function fmtTime(ts: number) {
+  const d = new Date(ts),
+    p = (n: number) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+export default function Home() {
+  const [theme, setTheme] = useState("");
+  const [count, setCount] = useState(1);
+  const [styles, setStyles] = useState<number[]>([1]);
+  const [davinciLoggedIn, setDavinciLoggedIn] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<GenerationResult | null>(null);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [selected, setSelected] = useState<HistoryItem | null>(null);
+  const [prevElements, setPrevElements] = useState<Record<string, string[]>>({});
+  const [pLabel, setPLabel] = useState("");
+  const [dark, setDark] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const [histOpen, setHistOpen] = useState(false);
+  const [histPage, setHistPage] = useState(0);
+  const [dhPage, setDhPage] = useState(0);
+
+  // Section collapse states
+  const [sec1Open, setSec1Open] = useState(true);
+  const [sec3Open, setSec3Open] = useState(true);
+  const [sec4Open, setSec4Open] = useState(true);
+
+  // Draft adjust section: images imported from split or uploaded
+  const [draftImages, setDraftImages] = useState<string[]>([]);
+  const [draftChecked, setDraftChecked] = useState<boolean[]>([]);
+  // "normal" or "gold" per group (index = group index)
+  const [draftTileTypes, setDraftTileTypes] = useState<("normal" | "gold")[]>([]);
+  const [draftSorting, setDraftSorting] = useState(false);
+  type DraftUndoEntry = { images: string[]; checked: boolean[]; tileTypes: ("normal" | "gold")[] };
+  const draftUndoStack = useRef<DraftUndoEntry[]>([]);
+  const pushDraftUndo = useCallback(() => {
+    draftUndoStack.current.push({ images: [...draftImages], checked: [...draftChecked], tileTypes: [...draftTileTypes] });
+    if (draftUndoStack.current.length > 30) draftUndoStack.current.shift();
+  }, [draftImages, draftChecked, draftTileTypes]);
+  const popDraftUndo = useCallback(() => {
+    const entry = draftUndoStack.current.pop();
+    if (!entry) return;
+    setDraftImages(entry.images);
+    setDraftChecked(entry.checked);
+    setDraftTileTypes(entry.tileTypes);
+  }, []);
+  const [draftHistory, setDraftHistory] = useState<DraftSnapshot[]>([]);
+  const restoreSnapshot = useCallback((snap: DraftSnapshot) => {
+    // Auto-save current before replacing
+    const curFilled = draftImages.filter(Boolean);
+    if (curFilled.length > 0) {
+      const curImgs = [...draftImages];
+      const alreadySaved = draftHistory.length > 0 && draftHistory[0].images.length === curImgs.length && draftHistory[0].images.every((v, i) => v === curImgs[i]);
+      if (!alreadySaved) {
+        setDraftHistory((p) => [{ images: curImgs, tileTypes: [...draftTileTypes], ts: Date.now(), label: "自动备份" }, ...p].slice(0, 20));
+      }
+    }
+    const imgs = [...snap.images];
+    while (imgs.length > 0 && !imgs[imgs.length - 1]) imgs.pop();
+    const types = snap.tileTypes ? [...snap.tileTypes] : [];
+    const minLen = types.length * 3;
+    while (imgs.length < minLen) imgs.push("");
+    setDraftImages(imgs);
+    setDraftChecked(new Array(imgs.length).fill(false));
+    setDraftTileTypes(types);
+  }, [draftImages, draftTileTypes, draftHistory]);
+  const draftHistLoaded = useRef(false);
+  const [draftHistBackup, setDraftHistBackup] = useState<DraftSnapshot[] | null>(null);
+  const [showUndoClear, setShowUndoClear] = useState(false);
+  const [confirmClearDraft, setConfirmClearDraft] = useState(false);
+  const [confirmClearSketch, setConfirmClearSketch] = useState(false);
+  const [dhOpen, setDhOpen] = useState(true);
+  const [histPreview, setHistPreview] = useState<DraftSnapshot | null>(null);
+  const [editingHistTs, setEditingHistTs] = useState<number | null>(null);
+  const [editingHistLabel, setEditingHistLabel] = useState("");
+  const [hpZoom, setHpZoom] = useState(1);
+  const [hpPan, setHpPan] = useState({ x: 0, y: 0 });
+  const hpZoomRef = useRef(1);
+  const hpPanRef = useRef({ x: 0, y: 0 });
+  const hpContainerRef = useRef<HTMLDivElement>(null);
+  const hpContentRef = useRef<HTMLDivElement>(null);
+
+  // Refine section
+  type RefineItem = { original: string; cutout: string; origFile?: string; cutFile?: string };
+  const [refineItems, setRefineItems] = useState<RefineItem[]>([]);
+  const [refineChecked, setRefineChecked] = useState<boolean[]>([]);
+  const [refineProcessing, setRefineProcessing] = useState(false);
+  const [refineProgress, setRefineProgress] = useState("");
+  const [refinePct, setRefinePct] = useState(0);
+  const refineAbort = useRef<AbortController | null>(null);
+  const [refineRetryData, setRefineRetryData] = useState<string[] | null>(null);
+  const [draftFullscreen, setDraftFullscreen] = useState(false);
+  const [draftZoom, setDraftZoom] = useState(1);
+  const [draftPan, setDraftPan] = useState({ x: 0, y: 0 });
+  const draftZoomRef = useRef(1);
+  const draftPanRef = useRef({ x: 0, y: 0 });
+  const draftContainerRef = useRef<HTMLDivElement>(null);
+  const draftContentRef = useRef<HTMLDivElement>(null);
+  // No auto-fill effect - tileTypes managed explicitly by add/import/load actions
+  // Rendering treats undefined tileTypes[gi] as "normal"
+
+  // Refine calls go through our proxy to avoid CORS
+  const REFINE_API = "/api/refine";
+
+  const exportTilesetPng = useCallback(async (images: string[], tileTypes: ("normal" | "gold")[]) => {
+    const groups = Math.max(Math.ceil(images.length / 3), tileTypes.length);
+    if (groups === 0) return;
+    const loadImg = (src: string) => new Promise<HTMLImageElement | null>((res) => {
+      if (!src) { res(null); return; }
+      const im = new Image(); im.onload = () => res(im); im.onerror = () => res(null); im.src = src;
+    });
+    const tileNormal = await loadImg("/mahjong/tile-normal.png");
+    const tileGold = await loadImg("/mahjong/tile-gold.png");
+    if (!tileNormal) return;
+    // Use the tile image's native width for maximum quality
+    const TW = tileNormal.width;
+    const TH = tileNormal.height;
+    const GT = Math.round(TW * 0.02);
+    const GGX = Math.round(TW * 0.25);
+    const GGY = Math.round(TH * 0.12);
+    const PAD = Math.round(TW * 0.25);
+    const LH = Math.round(TW * 0.18);
+    const COLS = 4;
+    const GW = TW * 3 + GT * 2;
+    const ROWS = Math.ceil(groups / COLS);
+    const cw = PAD * 2 + COLS * GW + (COLS - 1) * GGX;
+    const ch = PAD * 2 + ROWS * (LH + TH) + (ROWS - 1) * GGY;
+    const canvas = document.createElement("canvas");
+    canvas.width = cw; canvas.height = ch;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#1b4840"; ctx.fillRect(0, 0, cw, ch);
+    const icons = await Promise.all(images.map((s) => loadImg(s)));
+    const fontSize = Math.max(16, Math.round(TW * 0.14));
+    for (let gi = 0; gi < groups; gi++) {
+      const col = gi % COLS, row = Math.floor(gi / COLS);
+      const gx = PAD + col * (GW + GGX), gy = PAD + row * (LH + TH + GGY);
+      ctx.fillStyle = "rgba(255,255,255,0.3)";
+      ctx.font = `bold ${fontSize}px sans-serif`;
+      ctx.fillText(String(gi + 1), gx, gy + fontSize);
+      for (let si = 0; si < 3; si++) {
+        const idx = gi * 3 + si, tx = gx + si * (TW + GT), ty = gy + LH;
+        const tImg = (tileTypes[gi] === "gold" && tileGold) ? tileGold : tileNormal;
+        ctx.drawImage(tImg, tx, ty, TW, TH);
+        const icon = idx < icons.length ? icons[idx] : null;
+        if (icon) {
+          const ix = tx + TW * 0.01, iy = ty + TH * 0.01;
+          const iw = TW * 0.90, ih = TH * 0.90, pi = Math.min(iw, ih) * 0.06;
+          const aw = iw - pi * 2, ah = ih - pi * 2;
+          const sc = Math.min(aw / icon.width, ah / icon.height);
+          const dw = icon.width * sc, dh = icon.height * sc;
+          ctx.drawImage(icon, ix + pi + (aw - dw) / 2, iy + pi + (ah - dh) / 2, dw, dh);
+        }
+      }
+    }
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `mahjong-tileset-${groups}groups.png`;
+      a.click(); URL.revokeObjectURL(a.href);
+    }, "image/png");
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const s = localStorage.getItem(THEME_STORAGE);
+    if (s) setTheme(s);
+    setHistory(loadHistory());
+    setPrevElements(loadPrevElements());
+    const dm = localStorage.getItem("dark-mode");
+    if (dm === "true") setDark(true);
+  }, []);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    document.documentElement.classList.toggle("dark", dark);
+    localStorage.setItem("dark-mode", String(dark));
+  }, [dark]);
+  useEffect(() => {
+    if (typeof window !== "undefined") localStorage.setItem(THEME_STORAGE, theme);
+  }, [theme]);
+  useEffect(() => {
+    if (!draftHistLoaded.current) return;
+    saveDraftHistoryAsync(draftHistory);
+  }, [draftHistory]);
+  useEffect(() => {
+    let cancelled = false;
+    loadDraftHistoryAsync().then((loaded) => {
+      if (cancelled) return;
+      if (loaded.length > 0) setDraftHistory(loaded);
+      draftHistLoaded.current = true;
+    });
+    return () => { cancelled = true; draftHistLoaded.current = false; };
+  }, []);
+  const prevCount = useMemo(() => {
+    const key = theme.trim();
+    return key ? (prevElements[key]?.length ?? 0) : 0;
+  }, [theme, prevElements]);
+
+  const addH = useCallback((d: GenerationResult) => {
+    const it: HistoryItem = {
+      ...d,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: Date.now(),
+    };
+    setHistory((prev) => {
+      const n = [it, ...prev].slice(0, MAX_HISTORY);
+      saveHistory(n);
+      return n;
+    });
+  }, []);
+  const delH = useCallback((id: string) => {
+    setHistory((prev) => {
+      const n = prev.filter((i) => i.id !== id);
+      saveHistory(n);
+      return n;
+    });
+    setSelected((p) => (p?.id === id ? null : p));
+  }, []);
+  const clearH = useCallback(() => {
+    setHistory([]);
+    setSelected(null);
+    saveHistory([]);
+  }, []);
+
+  const toggleStyle = useCallback((s: number) => {
+    setStyles((prev) => {
+      if (prev.includes(s)) {
+        const next = prev.filter((v) => v !== s);
+        return next.length === 0 ? prev : next;
+      }
+      return [...prev, s].sort();
+    });
+  }, []);
+
+  const clearPrevElements = useCallback(() => {
+    const key = theme.trim();
+    if (!key) return;
+    setPrevElements((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      savePrevElements(next);
+      return next;
+    });
+  }, [theme]);
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+
+    // If already loading, abort
+    if (loading) {
+      abortRef.current?.abort();
+      return;
+    }
+
+    if (!theme.trim()) {
+      setError("请输入主题名称");
+      return;
+    }
+
+    const davinciApiKey = typeof window !== "undefined" ? localStorage.getItem(DAVINCI_API_KEY_STORAGE) : null;
+    if (!davinciApiKey?.trim()) {
+      setError("请先点击右上角“登录”，填写 Davinci API Key 后再生图。");
+      return;
+    }
+
+    const ac = new AbortController();
+    abortRef.current = ac;
+
+    setLoading(true);
+    setError("");
+    setResult(null);
+    setSelected(null);
+    setProgress(2);
+    setPLabel("连接服务器…");
+
+    try {
+      const apiKey = typeof window !== "undefined" ? localStorage.getItem(API_KEY_STORAGE) : null;
+      const currentPrev = prevElements[theme.trim()] || [];
+      const res = await fetch("/api/theme-icons", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+        signal: ac.signal,
+          body: JSON.stringify({
+          theme: theme.trim(),
+          count,
+          styles,
+          previousElements: currentPrev,
+            ...(apiKey ? { apiKey } : {}),
+            ...(davinciApiKey ? { davinciApiKey } : {}),
+          }),
+        });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        throw new Error((errData as { error?: string })?.error || `请求失败 (${res.status})`);
+      }
+
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error("浏览器不支持流式响应");
+      const decoder = new TextDecoder();
+      let buf = "";
+      let gotResult = false;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+
+        const parts = buf.split("\n\n");
+        buf = parts.pop() || "";
+
+        for (const part of parts) {
+          let eventType = "message";
+          let dataStr = "";
+          for (const line of part.split("\n")) {
+            if (line.startsWith("event: ")) eventType = line.slice(7).trim();
+            else if (line.startsWith("data: ")) dataStr = line.slice(6);
+          }
+          if (!dataStr) continue;
+
+          try {
+            const payload = JSON.parse(dataStr);
+
+            if (eventType === "progress") {
+              setProgress(payload.percent ?? 0);
+              if (payload.label) setPLabel(payload.label);
+            } else if (eventType === "result") {
+              const data = payload as GenerationResult;
+              setResult(data);
+              addH(data);
+              setPrevElements((prev) => {
+                const key = theme.trim();
+                const updated = { ...prev, [key]: [...(prev[key] || []), ...data.elements] };
+                savePrevElements(updated);
+                return updated;
+              });
+              gotResult = true;
+            } else if (eventType === "error") {
+              throw new Error(payload.message || "生成失败");
+            }
+          } catch (parseErr) {
+            if (parseErr instanceof SyntaxError) {
+              continue;
+            }
+            throw parseErr;
+          }
+        }
+      }
+
+      if (!gotResult) throw new Error("服务端未返回结果");
+      setProgress(100);
+      setPLabel("完成");
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setProgress(0);
+        setPLabel("");
+        setError("已取消生成");
+      } else {
+        setProgress(0);
+        setPLabel("");
+        setError(err instanceof Error ? err.message : "网络异常");
+      }
+    } finally {
+      abortRef.current = null;
+      setLoading(false);
+    }
+  };
+
+  const [lightbox, setLightbox] = useState<{ idx: number } | null>(null);
+  // allTiles[imageIndex] = string[] of 9 tile data URLs (original)
+  // allCutTiles[imageIndex] = string[] of 9 tile data URLs (cutout version)
+  const [allTiles, setAllTiles] = useState<string[][]>([]);
+  const [allCutTiles, setAllCutTiles] = useState<string[][]>([]);
+  const [tileChecked, setTileChecked] = useState<boolean[]>([]);
+  // which image's tiles to show; -1 = show all images' tiles combined
+  const [tileSource, setTileSource] = useState(0);
+
+  const active = selected || result;
+  const imgs = active?.imageUrls ?? (active ? [active.imageUrl] : []);
+  const cuts = active?.cutoutUrls ?? [];
+  const multi = imgs.length > 1;
+  const hasCutouts = cuts.length > 0;
+
+  // Smart split: detect white gaps between icons instead of equal division
+  useEffect(() => {
+    if (!active || imgs.length === 0) { setAllTiles([]); setAllCutTiles([]); setTileChecked([]); return; }
+    let cancelled = false;
+
+    function findGapSplits(profile: number[], count: number, total: number): number[] {
+      // profile[i] = whiteness ratio for row/col i
+      // find `count` best gap positions to divide into count+1 bands
+      const minGap = Math.floor(total * 0.02);
+      // find gap regions: contiguous stretches where whiteness > threshold
+      const thresh = 0.75;
+      const gaps: { start: number; end: number; score: number }[] = [];
+      let gs = -1;
+      for (let i = 0; i < profile.length; i++) {
+        if (profile[i] >= thresh) {
+          if (gs < 0) gs = i;
+        } else {
+          if (gs >= 0) {
+            const len = i - gs;
+            if (len >= minGap) {
+              const score = profile.slice(gs, i).reduce((a, b) => a + b, 0);
+              gaps.push({ start: gs, end: i, score });
+            }
+            gs = -1;
+          }
+        }
+      }
+      if (gs >= 0) {
+        const len = profile.length - gs;
+        if (len >= minGap) {
+          const score = profile.slice(gs).reduce((a, b) => a + b, 0);
+          gaps.push({ start: gs, end: profile.length, score });
+        }
+      }
+
+      // Remove edge gaps (top/bottom/left/right margins)
+      const margin = Math.floor(total * 0.08);
+      const inner = gaps.filter((g) => g.start > margin && g.end < total - margin);
+
+      // Sort by score (widest whitest gaps first) and pick `count`
+      inner.sort((a, b) => b.score - a.score);
+      const picks = inner.slice(0, count).sort((a, b) => a.start - b.start);
+
+      if (picks.length === count) {
+        return picks.map((g) => Math.round((g.start + g.end) / 2));
+      }
+      // Fallback: equal division
+      return Array.from({ length: count }, (_, i) => Math.round((total * (i + 1)) / (count + 1)));
+    }
+
+    function loadImg(url: string): Promise<HTMLImageElement> {
+      return new Promise((res, rej) => { const img = new Image(); img.crossOrigin = "anonymous"; img.onload = () => res(img); img.onerror = rej; img.src = url; });
+    }
+
+    // Crop a tile to the bounding box of non-transparent pixels (with padding)
+    function cropToContent(canvas: HTMLCanvasElement, pad = 4): string {
+      const ctx = canvas.getContext("2d")!;
+      const w = canvas.width, h = canvas.height;
+      const data = ctx.getImageData(0, 0, w, h).data;
+      let top = h, left = w, bottom = 0, right = 0;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (data[(y * w + x) * 4 + 3] > 10) { // alpha > 10
+            if (y < top) top = y;
+            if (y > bottom) bottom = y;
+            if (x < left) left = x;
+            if (x > right) right = x;
+          }
+        }
+      }
+      if (bottom <= top || right <= left) return canvas.toDataURL("image/png");
+      const cx = Math.max(0, left - pad), cy = Math.max(0, top - pad);
+      const cw = Math.min(w - cx, right - left + 1 + pad * 2);
+      const ch = Math.min(h - cy, bottom - top + 1 + pad * 2);
+      const out = document.createElement("canvas");
+      out.width = cw; out.height = ch;
+      out.getContext("2d")!.drawImage(canvas, cx, cy, cw, ch, 0, 0, cw, ch);
+      return out.toDataURL("image/png");
+    }
+
+    function splitWithBands(img: HTMLImageElement, rowBands: number[], colBands: number[], trimAlpha: boolean): string[] {
+      const tiles: string[] = [];
+      for (let r = 0; r < 3; r++) {
+        for (let c = 0; c < 3; c++) {
+          const sx = colBands[c], sy = rowBands[r];
+          const sw = colBands[c + 1] - sx, sh = rowBands[r + 1] - sy;
+          const cv = document.createElement("canvas");
+          cv.width = sw; cv.height = sh;
+          cv.getContext("2d")!.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+          tiles.push(trimAlpha ? cropToContent(cv) : cv.toDataURL("image/png"));
+        }
+      }
+      return tiles;
+    }
+
+    (async () => {
+      const results: string[][] = [];
+      const cutResults: string[][] = [];
+
+      for (let ii = 0; ii < imgs.length; ii++) {
+        try {
+          // Use cutout image for gap detection if available (transparency-based)
+          const primaryUrl = cuts[ii] || imgs[ii];
+          const primaryImg = await loadImg(primaryUrl);
+          const w = primaryImg.naturalWidth, h = primaryImg.naturalHeight;
+
+          const scanCv = document.createElement("canvas");
+          scanCv.width = w; scanCv.height = h;
+          const scanCtx = scanCv.getContext("2d")!;
+          scanCtx.drawImage(primaryImg, 0, 0);
+          const data = scanCtx.getImageData(0, 0, w, h).data;
+
+          if (cuts[ii]) {
+            // For cutout: detect gaps by transparency (rows/cols where most pixels are transparent)
+            const rowProfile: number[] = [];
+            for (let y = 0; y < h; y++) {
+              let tc = 0;
+              for (let x = 0; x < w; x++) { if (data[(y * w + x) * 4 + 3] < 20) tc++; }
+              rowProfile.push(tc / w); // ratio of transparent pixels
+            }
+            const colProfile: number[] = [];
+            for (let x = 0; x < w; x++) {
+              let tc = 0;
+              for (let y = 0; y < h; y++) { if (data[(y * w + x) * 4 + 3] < 20) tc++; }
+              colProfile.push(tc / h);
+            }
+            const hSplits = findGapSplits(rowProfile, 2, h);
+            const vSplits = findGapSplits(colProfile, 2, w);
+            const rowBands = [0, ...hSplits, h];
+            const colBands = [0, ...vSplits, w];
+
+            // Split cutout with tight crop
+            cutResults.push(splitWithBands(primaryImg, rowBands, colBands, true));
+            // Split original with same bands (no crop)
+            try {
+              const origImg = await loadImg(imgs[ii]);
+              results.push(splitWithBands(origImg, rowBands, colBands, false));
+            } catch { results.push([]); }
+          } else {
+            // No cutout: use whiteness-based detection on original
+            const rowProfile: number[] = [];
+            for (let y = 0; y < h; y++) {
+              let wc = 0;
+              for (let x = 0; x < w; x++) { const idx = (y * w + x) * 4; if (data[idx] > 230 && data[idx + 1] > 230 && data[idx + 2] > 230) wc++; }
+              rowProfile.push(wc / w);
+            }
+            const colProfile: number[] = [];
+            for (let x = 0; x < w; x++) {
+              let wc = 0;
+              for (let y = 0; y < h; y++) { const idx = (y * w + x) * 4; if (data[idx] > 230 && data[idx + 1] > 230 && data[idx + 2] > 230) wc++; }
+              colProfile.push(wc / h);
+            }
+            const hSplits = findGapSplits(rowProfile, 2, h);
+            const vSplits = findGapSplits(colProfile, 2, w);
+            const rowBands = [0, ...hSplits, h];
+            const colBands = [0, ...vSplits, w];
+            results.push(splitWithBands(primaryImg, rowBands, colBands, false));
+            cutResults.push([]);
+          }
+        } catch { results.push([]); cutResults.push([]); }
+      }
+      if (!cancelled) {
+        setAllTiles(results);
+        setAllCutTiles(cutResults);
+        const total = results.reduce((s, t) => s + t.length, 0);
+        setTileChecked(new Array(total).fill(false));
+        setTileSource(0);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [active, imgs.join(",")]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const visibleTiles = useMemo(() => {
+    if (allTiles.length === 0) return [];
+    if (multi && tileSource === -1) return allTiles.flat();
+    const idx = Math.min(tileSource, allTiles.length - 1);
+    return allTiles[idx] ?? [];
+  }, [allTiles, tileSource, multi]);
+
+  const checkedOffset = useMemo(() => {
+    if (!multi || tileSource === -1) return 0;
+    let off = 0;
+    for (let i = 0; i < tileSource && i < allTiles.length; i++) off += allTiles[i].length;
+    return off;
+  }, [allTiles, tileSource, multi]);
+
+  const visibleCutTiles = useMemo(() => {
+    if (allCutTiles.length === 0) return [];
+    if (multi && tileSource === -1) return allCutTiles.flat();
+    const idx = Math.min(tileSource, allCutTiles.length - 1);
+    return allCutTiles[idx] ?? [];
+  }, [allCutTiles, tileSource, multi]);
+
+  const toggleTile = useCallback((localIdx: number) => {
+    const globalIdx = checkedOffset + localIdx;
+    setTileChecked((prev) => prev.map((v, j) => j === globalIdx ? !v : v));
+  }, [checkedOffset]);
+
+  const selectedCount = tileChecked.filter(Boolean).length;
+
+  const downloadSelectedTiles = useCallback(() => {
+    let gi = 0;
+    allTiles.forEach((tiles, imgIdx) => {
+      tiles.forEach((url, ti) => {
+        if (tileChecked[gi]) {
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `icon-${imgIdx + 1}-${ti + 1}.png`;
+          a.click();
+        }
+        gi++;
+      });
+    });
+  }, [allTiles, tileChecked]);
+
+  const startRefine = useCallback(async (sel: string[]) => {
+    const ac = new AbortController();
+    refineAbort.current = ac;
+    setSec4Open(true);
+    setRefineProcessing(true);
+    setRefinePct(0);
+    setRefineProgress(`提交 ${sel.length} 张图片…`);
+    const total = sel.length;
+    let succeeded = 0, failed = 0;
+    const TASK_TIMEOUT = 40; // max polls per task (40 × 3s = 2min)
+    try {
+      const fd = new FormData();
+      for (let k = 0; k < sel.length; k++) {
+        if (ac.signal.aborted) throw new DOMException("已取消", "AbortError");
+        const dataUrl = sel[k];
+        let blob: Blob;
+        if (dataUrl.startsWith("data:")) {
+          const [header, b64] = dataUrl.split(",");
+          const mime = header.match(/:(.*?);/)?.[1] || "image/png";
+          const bin = atob(b64);
+          const arr = new Uint8Array(bin.length);
+          for (let j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
+          blob = new Blob([arr], { type: mime });
+        } else {
+          const resp = await fetch(dataUrl);
+          blob = await resp.blob();
+        }
+        fd.append("images", blob, `draft-${k + 1}.png`);
+      }
+      setRefinePct(5);
+      const res = await fetch(REFINE_API, { method: "POST", body: fd, signal: ac.signal });
+        const data = await res.json();
+      if (!data.success) throw new Error(data.error || "提交失败");
+      const tasks = data.tasks as { promptId?: string; error?: string }[];
+      setRefinePct(10);
+      setRefineProgress(`已提交，开始处理 0/${total}…`);
+
+      for (let ti = 0; ti < tasks.length; ti++) {
+        if (ac.signal.aborted) throw new DOMException("已取消", "AbortError");
+        const t = tasks[ti];
+        if (!t.promptId) { failed++; continue; }
+        setRefineProgress(`处理中 ${ti + 1}/${total}…`);
+        let item: RefineItem | null = null;
+        for (let p = 0; p < TASK_TIMEOUT; p++) {
+          if (ac.signal.aborted) throw new DOMException("已取消", "AbortError");
+          await new Promise((r) => setTimeout(r, 3000));
+          try {
+            const r2 = await fetch(`${REFINE_API}?task=${t.promptId}`, { signal: ac.signal });
+            const d2 = await r2.json();
+            const taskBase = 10 + (ti / total) * 85;
+            const taskSlice = 85 / total;
+            const pollRatio = Math.min(p / TASK_TIMEOUT, 0.95);
+            setRefinePct(Math.round(taskBase + taskSlice * pollRatio));
+            if (d2.status === "done") {
+              item = { original: d2.original || "", cutout: d2.cutout || "", origFile: d2.originalFilename, cutFile: d2.cutoutFilename };
+              break;
+            }
+            if (d2.status === "error") break;
+      } catch (e) {
+            if (e instanceof DOMException && e.name === "AbortError") throw e;
+          }
+        }
+        if (item) {
+          succeeded++;
+          setRefineItems((prev) => [...prev, item!]);
+          setRefineChecked((prev) => [...prev, false]);
+        } else {
+          failed++;
+        }
+        setRefinePct(Math.round(10 + ((ti + 1) / total) * 85));
+      }
+      setRefinePct(100);
+      setRefineRetryData(null);
+      if (failed > 0 && succeeded > 0) setRefineProgress(`完成 ${succeeded} 张，${failed} 张超时或失败`);
+      else if (succeeded > 0) setRefineProgress(`全部完成 ${succeeded} 张`);
+      else setRefineProgress("全部处理失败或超时");
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setRefineProgress("已取消");
+      } else {
+        setRefineProgress(err instanceof Error ? err.message : "处理失败");
+      }
+      } finally {
+      refineAbort.current = null;
+      setRefineProcessing(false);
+    }
+  }, [REFINE_API]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Ctrl+Z undo for draft group delete
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "z" && !e.shiftKey) {
+        if (draftUndoStack.current.length > 0) { e.preventDefault(); popDraftUndo(); }
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [popDraftUndo]);
+
+  // Auto-center draft fullscreen on open
+  useEffect(() => {
+    if (!draftFullscreen) return;
+    requestAnimationFrame(() => {
+      const container = draftContainerRef.current;
+      const content = draftContentRef.current;
+      if (!container || !content) return;
+      const cr = container.getBoundingClientRect();
+      const nr = content.getBoundingClientRect();
+      const np = { x: (cr.width - nr.width) / 2, y: (cr.height - nr.height) / 2 };
+      draftPanRef.current = np;
+      setDraftPan(np);
+    });
+  }, [draftFullscreen]);
+
+  // Auto-center history preview on open
+  useEffect(() => {
+    if (!histPreview) return;
+    requestAnimationFrame(() => {
+      const container = hpContainerRef.current;
+      const content = hpContentRef.current;
+      if (!container || !content) return;
+      const cr = container.getBoundingClientRect();
+      const nr = content.getBoundingClientRect();
+      const np = { x: (cr.width - nr.width) / 2, y: (cr.height - nr.height) / 2 };
+      hpPanRef.current = np;
+      setHpPan(np);
+    });
+  }, [histPreview]);
+
+  // Trim uploaded image to non-white/non-transparent content bounding box
+  const trimToContent = useCallback(async (dataUrl: string): Promise<string> => {
+    try {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      await new Promise<void>((res, rej) => { img.onload = () => res(); img.onerror = rej; img.src = dataUrl; });
+      const w = img.naturalWidth, h = img.naturalHeight;
+      const cv = document.createElement("canvas");
+      cv.width = w; cv.height = h;
+      const ctx = cv.getContext("2d")!;
+      ctx.drawImage(img, 0, 0);
+      const data = ctx.getImageData(0, 0, w, h).data;
+      let top = h, left = w, bottom = 0, right = 0;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const idx = (y * w + x) * 4;
+          const r = data[idx], g = data[idx + 1], b = data[idx + 2], a = data[idx + 3];
+          const isContent = a > 20 && !(r > 240 && g > 240 && b > 240);
+          if (isContent) {
+            if (y < top) top = y;
+            if (y > bottom) bottom = y;
+            if (x < left) left = x;
+            if (x > right) right = x;
+          }
+        }
+      }
+      if (bottom <= top || right <= left) return dataUrl;
+      const pad = 4;
+      const cx = Math.max(0, left - pad), cy = Math.max(0, top - pad);
+      const cw = Math.min(w - cx, right - left + 1 + pad * 2);
+      const ch = Math.min(h - cy, bottom - top + 1 + pad * 2);
+      const out = document.createElement("canvas");
+      out.width = cw; out.height = ch;
+      out.getContext("2d")!.drawImage(cv, cx, cy, cw, ch, 0, 0, cw, ch);
+      return out.toDataURL("image/png");
+    } catch {
+      return dataUrl;
+    }
+  }, []);
+
+  const openLightbox = useCallback((idx: number) => {
+    if (imgs.length > 0) setLightbox({ idx });
+  }, [imgs]);
+
+  const closeLightbox = useCallback(() => setLightbox(null), []);
+
+  return (
+    <div className="min-h-screen bg-[radial-gradient(circle_at_top,_rgba(96,165,250,0.18),_transparent_32%),linear-gradient(180deg,_#f4f9ff_0%,_#edf5ff_100%)] dark:bg-[radial-gradient(circle_at_top,_rgba(30,58,138,0.3),_transparent_32%),linear-gradient(180deg,_#0f172a_0%,_#1e293b_100%)]">
+      <main className="mx-auto flex min-h-screen max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6 lg:px-8">
+        {/* ── Top Bar ── */}
+        <div className="flex items-center justify-between">
+          <div className="inline-flex items-center gap-2.5 rounded-full border border-blue-100 bg-white/80 px-4 py-2 text-sm font-medium text-blue-700 shadow-sm backdrop-blur dark:border-slate-700 dark:bg-slate-800/80 dark:text-blue-300">
+            <span className="h-2 w-2 rounded-full bg-blue-500" />
+            节日麻将图标生成器
+          </div>
+          <div className="flex items-center gap-3">
+            <ApiKeySetting onStatusChange={setDavinciLoggedIn} />
+            <button
+              type="button"
+              onClick={() => setDark((d) => !d)}
+              className="relative h-7 w-12 rounded-full bg-slate-200 transition dark:bg-slate-600"
+              title={dark ? "切换到白天模式" : "切换到夜间模式"}
+            >
+              <span className={`absolute top-0.5 flex h-6 w-6 items-center justify-center rounded-full bg-white shadow transition-all dark:bg-slate-800 ${dark ? "left-[22px]" : "left-0.5"}`}>
+                {dark ? (
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-yellow-400"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                ) : (
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-amber-500"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
+                )}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* ── 1. 草图设计 ── */}
+        <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_20px_60px_rgba(37,99,235,0.10)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
+          <div className="px-5 pt-5 lg:px-7 lg:pt-7">
+            <button type="button" onClick={() => setSec1Open((o) => !o)} className="flex items-center gap-2 text-lg font-semibold text-ink dark:text-slate-200">
+              草图设计
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className={`text-slate-400 transition-transform ${sec1Open ? "rotate-180" : ""}`}><polyline points="6 9 12 15 18 9" /></svg>
+            </button>
+          </div>
+          {sec1Open && <div className="grid gap-6 p-5 lg:grid-cols-[400px_minmax(0,1fr)] lg:p-7">
+            {/* Left - Controls */}
+            <div className="space-y-5">
+              <form onSubmit={handleSubmit} className="space-y-4">
+                {/* Theme Input */}
+                <div>
+                  <label className="mb-1.5 block text-sm font-medium text-slate-700">主题名称</label>
+                  <input
+                    type="text"
+                    value={theme}
+                    onChange={(e) => setTheme(e.target.value)}
+                    placeholder="例如：圣诞节、春节、海洋、咖啡店"
+                    className="h-12 w-full rounded-xl border border-blue-100 bg-white px-4 text-sm text-slate-900 shadow-sm placeholder:text-slate-400"
+                  />
+                </div>
+
+                {/* Count Selector */}
+                <div>
+                  <label className="mb-1.5 block text-sm font-medium text-slate-700">
+                    生成张数 <span className="font-normal text-slate-400">（每张含 9 个图标）</span>
+                  </label>
+                  <div className="grid grid-cols-4 gap-2.5">
+                    {COUNT_OPTIONS.map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setCount(n)}
+                        className={`rounded-xl border-2 px-3 py-3 text-center transition ${
+                          count === n
+                            ? "border-blue-500 bg-blue-50 shadow shadow-blue-100"
+                            : "border-slate-200 bg-white hover:border-blue-200"
+                        }`}
+                      >
+                        <p className={`text-lg font-bold ${count === n ? "text-blue-700" : "text-slate-800"}`}>{n}</p>
+                        <p className="text-[11px] text-slate-500">张图</p>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Style Selector */}
+                <div>
+                  <label className="mb-1.5 block text-sm font-medium text-slate-700">
+                    参考风格 <span className="font-normal text-slate-400">（可多选，至少选 1 个）</span>
+                  </label>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {STYLE_OPTIONS.map((s) => {
+                      const on = styles.includes(s.id);
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => toggleStyle(s.id)}
+                          className={`rounded-xl border-2 px-3 py-3 text-left transition ${
+                            on
+                              ? "border-blue-500 bg-blue-50 shadow shadow-blue-100"
+                              : "border-slate-200 bg-white hover:border-blue-200"
+                          }`}
+                        >
+                          <p className={`text-sm font-semibold ${on ? "text-blue-700" : "text-slate-800"}`}>{s.name}</p>
+                          <p className="mt-1 text-[11px] text-slate-500">{s.hint}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className={`rounded-xl border px-3 py-2 text-xs ${davinciLoggedIn ? "border-emerald-100 bg-emerald-50/70 text-emerald-700" : "border-rose-100 bg-rose-50/80 text-rose-700"}`}>
+                  {davinciLoggedIn ? "Davinci 已登录，可以开始生图。" : "请先点击右上角“登录”，填写 Davinci API Key，否则无法成功生图。"}
+                </div>
+
+                {/* Dedup Info */}
+                <div className="flex items-center justify-between rounded-xl border border-amber-100 bg-amber-50/60 px-3 py-2">
+                  <p className="text-xs text-amber-700">
+                    已记录 <span className="font-semibold">{prevCount}</span> 个历史元素
+                    {prevCount > 0 ? "，本次将自动去重" : ""}
+                  </p>
+                  {prevCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearPrevElements}
+                      className="rounded-md border border-amber-200 bg-white px-2 py-0.5 text-[11px] text-amber-600 hover:bg-amber-50"
+                    >
+                      重置
+                    </button>
+                  )}
+                </div>
+
+                {/* Submit */}
+                <button
+                  type="submit"
+                  disabled={!davinciLoggedIn && !loading}
+                  className={`h-12 w-full rounded-xl text-sm font-semibold text-white shadow-lg transition hover:opacity-95 ${
+                    loading
+                      ? "bg-gradient-to-r from-red-500 to-orange-500 shadow-red-500/20"
+                      : !davinciLoggedIn
+                        ? "cursor-not-allowed bg-slate-400 shadow-slate-300/30"
+                        : "bg-gradient-to-r from-blue-600 to-sky-500 shadow-blue-500/20"
+                  }`}
+                >
+                  {loading ? "取消生成" : davinciLoggedIn ? "开始生成" : "请先登录"}
+                </button>
+              </form>
+
+              {/* Progress */}
+              <div className="rounded-2xl border border-blue-100 bg-blue-50/60 p-4">
+                <div className="mb-2 flex items-center justify-between text-xs">
+                  <span className="font-medium text-slate-600">进度</span>
+                  <span className="font-semibold text-blue-700">{progress}%</span>
+                </div>
+                <div className="h-2 overflow-hidden rounded-full bg-white">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-blue-500 to-cyan-400 transition-all duration-500"
+                    style={{ width: `${progress}%` }}
+                  />
+                </div>
+                <p className="mt-2 text-xs text-slate-500">
+                  {loading ? pLabel : active ? "已完成" : "等待输入"}
+                </p>
+              </div>
+
+        {error && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+            {error}
+          </div>
+        )}
+
+              {active?.warning && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-700">
+                  {active.warning}
+                </div>
+              )}
+
+              {/* Elements & Prompt (collapsed by default) */}
+              {active && (
+                <details className="rounded-2xl border border-slate-200 bg-slate-50/80 dark:border-slate-600 dark:bg-slate-700/50">
+                  <summary className="cursor-pointer px-4 py-3 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    本次元素（{active.elements.length}）& 提示词
+                  </summary>
+                  <div className="space-y-3 px-4 pb-4">
+                    <div className="flex flex-wrap gap-1.5">
+                      {active.elements.map((el) => (
+                        <span key={el} className="rounded-md border border-blue-100 bg-white px-2 py-0.5 text-xs text-slate-700 dark:border-slate-500 dark:bg-slate-600 dark:text-slate-200">{el}</span>
+                      ))}
+                    </div>
+                    <div>
+                      <p className="mb-1 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">提示词</p>
+                      <p className="rounded-xl border border-slate-200 bg-white p-3 text-xs leading-6 text-slate-600 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300">{active.prompt}</p>
+                    </div>
+                  </div>
+                </details>
+              )}
+
+              {/* History inside draft design */}
+              {history.length > 0 && (() => {
+                const HP = 9; // 3 rows × 3 cols per page
+                const hPages = Math.ceil(history.length / HP);
+                const safeP = Math.min(histPage, hPages - 1);
+                const hSlice = history.slice(safeP * HP, safeP * HP + HP);
+                return (
+                  <details className="rounded-2xl border border-slate-200 bg-slate-50/80 dark:border-slate-600 dark:bg-slate-700/50">
+                    <summary className="flex cursor-pointer items-center justify-between px-4 py-3 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                      <span>历史记录 ({history.length})</span>
+                      {!confirmClearSketch ? (
+                        <button type="button" onClick={(e) => { e.preventDefault(); e.stopPropagation(); setConfirmClearSketch(true); }} className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-400 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-400">清空</button>
+                      ) : (
+                        <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                          <span className="text-[10px] text-red-500">确定清空{history.length}条？</span>
+                          <button type="button" onClick={(e) => { e.preventDefault(); clearH(); setConfirmClearSketch(false); }}
+                            className="rounded bg-red-500 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-red-600">确定</button>
+                          <button type="button" onClick={(e) => { e.preventDefault(); setConfirmClearSketch(false); }}
+                            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] text-slate-500 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-700">取消</button>
+                        </div>
+                      )}
+                    </summary>
+                    <div className="px-3 pb-3">
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {hSlice.map((item) => {
+                          const isOn = selected?.id === item.id;
+                          const thumb = item.imageUrls?.[0] || item.imageUrl;
+                          const cnt = item.imageUrls?.length ?? 0;
+                          return (
+                            <button key={item.id} type="button" onClick={() => { setSelected(isOn ? null : item); if (!isOn) setResult(null); }}
+                              className={`relative overflow-hidden rounded-lg border-2 transition ${isOn ? "border-blue-500" : "border-transparent hover:border-blue-200"}`}>
+                              <div className="relative aspect-square bg-slate-100 dark:bg-slate-700">
+                                <img src={thumb} alt={item.theme} className="h-full w-full object-cover" loading="lazy" />
+                                {isOn && <div className="absolute inset-0 bg-blue-500/20" />}
+                                {cnt > 1 && <span className="absolute left-0.5 top-0.5 rounded bg-black/60 px-1 py-px text-[9px] text-white">{cnt}张</span>}
+                              </div>
+                              <p className="truncate bg-white px-1 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">{item.theme}</p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {hPages > 1 && (
+                        <div className="mt-2 flex items-center justify-center gap-2">
+                          <button type="button" disabled={safeP === 0} onClick={() => setHistPage((p) => Math.max(0, p - 1))}
+                            className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 text-slate-400 disabled:opacity-30 dark:border-slate-600">
+                            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                          </button>
+                          <span className="text-[10px] text-slate-400">{safeP + 1}/{hPages}</span>
+                          <button type="button" disabled={safeP >= hPages - 1} onClick={() => setHistPage((p) => Math.min(hPages - 1, p + 1))}
+                            className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 text-slate-400 disabled:opacity-30 dark:border-slate-600">
+                            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </details>
+                );
+              })()}
+            </div>
+
+            {/* Right - Preview */}
+            <div className="flex flex-col">
+              <div className="flex h-full min-h-[480px] flex-col rounded-2xl border border-slate-200 bg-gradient-to-b from-white to-blue-50/40 p-4 shadow-inner shadow-blue-50">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <p className="text-sm text-slate-500 dark:text-slate-400">
+                    {active
+                      ? `${active.theme} · 参考图生图 · 9图标${multi ? ` · ${imgs.length} 张` : ""}`
+                      : "预览区"}
+                  </p>
+                  {active && (
+                    <div className="flex gap-1.5">
+                      {imgs.map((url, i) => (
+                        <a key={`o${i}`} href={url} download className="rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-700 dark:bg-slate-600 dark:hover:bg-slate-500">
+                          {multi ? `原图${i + 1}` : "下载原图"}
+                        </a>
+                      ))}
+                      {hasCutouts && cuts.map((url, i) => (
+                        <a key={`c${i}`} href={url} download className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200 dark:hover:bg-slate-600">
+                          {multi ? `抠图${i + 1}` : "下载抠图"}
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {active ? (
+                  <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-dashed border-blue-200 bg-white dark:border-slate-600 dark:bg-slate-800">
+                    {/* Tab bar for multi-image: switch between images */}
+                    {multi && (
+                      <div className="flex shrink-0 gap-1 border-b border-slate-100 px-3 pt-2 dark:border-slate-700">
+                        {imgs.map((_, i) => (
+                          <button key={i} type="button" onClick={() => setTileSource(i)}
+                            className={`rounded-t-lg px-3 py-1.5 text-xs font-medium transition ${tileSource === i ? "bg-blue-50 text-blue-700 dark:bg-slate-700 dark:text-blue-300" : "text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"}`}
+                          >
+                            图{i + 1}
+                          </button>
+                        ))}
+                        <button type="button" onClick={() => openLightbox(tileSource)} className="ml-auto px-2 py-1.5 text-xs text-slate-400 hover:text-blue-600 dark:hover:text-blue-300">
+                          查看原图
+                        </button>
+                      </div>
+                    )}
+                    {!multi && (
+                      <div className="flex shrink-0 justify-end border-b border-slate-100 px-3 pt-2 dark:border-slate-700">
+                        <button type="button" onClick={() => openLightbox(0)} className="px-2 py-1.5 text-xs text-slate-400 hover:text-blue-600 dark:hover:text-blue-300">查看原图</button>
+                      </div>
+                    )}
+
+                    {/* Tile grid — mahjong style for style 1, plain for style 2 */}
+                    {visibleTiles.length > 0 ? (() => {
+                      const isMahjong = styles.includes(1);
+                      if (isMahjong) {
+                        return (
+                          <div className="flex-1 overflow-y-auto rounded-lg p-2" style={{ backgroundColor: "#1b4840" }}>
+                            <div className="grid grid-cols-3 gap-1">
+                              {visibleTiles.map((tile, i) => {
+                                const gi = checkedOffset + i;
+                                const on = tileChecked[gi];
+                                const displayTile = visibleCutTiles[i] || tile;
+                                return (
+                                  <div key={i} className={`relative overflow-hidden rounded-lg transition cursor-pointer ${on ? "ring-2 ring-blue-400 ring-offset-2 ring-offset-[#1b4840]" : ""}`}
+                                    onClick={() => setLightbox({ idx: i })}>
+                                    <img src="/mahjong/tile-normal.png" alt="" className="block w-full" draggable={false} />
+                                    <div className="absolute left-[1%] right-[9%] top-[1%] bottom-[9%] flex items-center justify-center p-[6%]"><img src={displayTile} alt={`图标${i + 1}`} className="max-h-full max-w-full object-contain" draggable={false} /></div>
+                                    {/* Checkbox area — hit zone covers top-right quarter */}
+                                    <div className="absolute right-0 top-0 z-10 flex h-[40%] w-[40%] cursor-pointer items-start justify-end p-1" onClick={(e) => { e.stopPropagation(); toggleTile(i); }}>
+                                      <span className={`flex h-5 w-5 items-center justify-center rounded-full text-[10px] font-medium shadow transition ${on ? "bg-blue-500 text-white" : "bg-black/30 text-white/80"}`}>
+                                        {on ? <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg> : i + 1}
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      }
+                      // Plain style (合成物 or mixed)
+                      return (
+                        <div className="flex-1 overflow-y-auto p-3">
+                          <div className="grid grid-cols-3 gap-2">
+                            {visibleTiles.map((tile, i) => {
+                              const gi = checkedOffset + i;
+                              const on = tileChecked[gi];
+                              return (
+                                <div key={i} className={`relative overflow-hidden rounded-xl border-2 cursor-pointer transition ${on ? "border-blue-500 shadow-md shadow-blue-200 dark:shadow-blue-500/20" : "border-slate-200 dark:border-slate-600"}`}
+                                  onClick={() => setLightbox({ idx: i })}>
+                                  <img src={tile} alt={`图标${i + 1}`} className="w-full object-contain" />
+                                  <div className="absolute right-0 top-0 z-10 flex h-[40%] w-[40%] cursor-pointer items-start justify-end p-1" onClick={(e) => { e.stopPropagation(); toggleTile(i); }}>
+                                    <span className={`flex h-5 w-5 items-center justify-center rounded-full text-[10px] shadow transition ${on ? "bg-blue-500 text-white" : "bg-black/20 text-white/70 dark:bg-white/10"}`}>
+                                      {on ? <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg> : i + 1}
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })() : (
+                      <div className="flex flex-1 items-center justify-center rounded-lg p-6 text-xs text-white/50" style={{ backgroundColor: "#1b4840" }}>
+                        切图中…
+                      </div>
+                    )}
+
+                    {/* Bottom action bar */}
+                    {visibleTiles.length > 0 && (
+                      <div className="flex shrink-0 items-center justify-between border-t border-slate-100 px-3 py-2 dark:border-slate-700">
+                        <div className="flex items-center gap-2">
+                          <button type="button" onClick={() => { const all = tileChecked.every(Boolean); setTileChecked(tileChecked.map(() => !all)); }}
+                            className="text-xs text-slate-500 hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-300">
+                            {tileChecked.every(Boolean) ? "取消全选" : "全选"}
+                          </button>
+                          <span className="text-xs text-slate-400">已选 {selectedCount}</span>
+                        </div>
+                        <div className="flex gap-1.5">
+                          <button type="button" onClick={() => {
+                            const flatOrig = allTiles.flat();
+                            const flatCut = allCutTiles.flat();
+                            const selIdxs = flatOrig.map((_, i) => tileChecked[i] ? i : -1).filter((i) => i >= 0);
+                            const selImgs = selIdxs.map((i) => flatCut[i] || flatOrig[i]);
+                            if (selImgs.length === 0) return;
+
+                            const existing = new Set(draftImages.filter(Boolean));
+                            const newOnes = selImgs.filter((s) => !existing.has(s));
+                            if (newOnes.length === 0) return;
+
+                            const nextImgs = [...draftImages];
+                            const nextChk = [...draftChecked];
+                            const nextTypes = [...draftTileTypes];
+
+                            // 1) Find the boundary: slots before gold groups are "normal zone"
+                            const firstGoldGi = nextTypes.findIndex((t) => t === "gold");
+                            const normalEnd = firstGoldGi >= 0 ? firstGoldGi * 3 : nextImgs.length;
+
+                            // 2) Fill empty slots in normal zone first
+                            let queue = [...newOnes];
+                            for (let i = 0; i < normalEnd && queue.length > 0; i++) {
+                              if (!nextImgs[i]) {
+                                nextImgs[i] = queue.shift()!;
+                                while (nextChk.length <= i) nextChk.push(false);
+                                nextChk[i] = false;
+                              }
+                            }
+
+                            // 3) If still more to place, insert new slots before gold groups
+                            if (queue.length > 0) {
+                              const insertAt = firstGoldGi >= 0 ? firstGoldGi * 3 : nextImgs.length;
+                              nextImgs.splice(insertAt, 0, ...queue);
+                              nextChk.splice(insertAt, 0, ...new Array(queue.length).fill(false));
+                            }
+
+                            // 4) Remove trailing empty normal groups (keep gold groups)
+                            const goldStart = nextTypes.findIndex((t) => t === "gold");
+                            const trimEnd = goldStart >= 0 ? goldStart * 3 : nextImgs.length;
+                            while (trimEnd > 0 && nextImgs.length > trimEnd) {
+                              // don't trim past gold zone
+                              break;
+                            }
+                            // Trim empty normal slots from end of normal zone
+                            if (goldStart < 0) {
+                              while (nextImgs.length > 0 && !nextImgs[nextImgs.length - 1]) {
+                                nextImgs.pop(); nextChk.pop();
+                              }
+                            } else {
+                              // Trim empties right before gold zone
+                              while (goldStart * 3 > 0) {
+                                const checkIdx = goldStart * 3 - 1;
+                                if (checkIdx < nextImgs.length && !nextImgs[checkIdx]) {
+                                  // Check if entire group is empty
+                                  const groupBase = Math.floor(checkIdx / 3) * 3;
+                                  const groupEmpty = [0, 1, 2].every((s) => !nextImgs[groupBase + s]);
+                                  if (groupEmpty) {
+                                    nextImgs.splice(groupBase, 3);
+                                    nextChk.splice(groupBase, 3);
+                                  } else break;
+                                } else break;
+                              }
+                            }
+
+                            setDraftImages(nextImgs);
+                            setDraftChecked(nextChk);
+                            setDraftTileTypes(nextTypes);
+                            setSec3Open(true);
+                          }} disabled={selectedCount === 0}
+                            className="rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 transition hover:bg-blue-50 disabled:opacity-40 dark:border-blue-500 dark:bg-slate-700 dark:text-blue-300 dark:hover:bg-slate-600">
+                            导入草图调整
+                          </button>
+                          <button type="button" onClick={downloadSelectedTiles} disabled={selectedCount === 0}
+                            className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-40 dark:bg-blue-500 dark:hover:bg-blue-600">
+                            下载选中
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-1 items-center justify-center rounded-lg" style={{ backgroundColor: "#1b4840" }}>
+                    <div className="flex flex-col items-center gap-3 text-center text-white/40">
+                      <div className="flex h-16 w-16 items-center justify-center rounded-2xl text-2xl bg-white/10">
+                        🀄
+                      </div>
+                      <p className="text-sm">输入主题并点击生成</p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>}
+        </section>
+
+        {/* History section removed — now inside 草图设计 left panel */}
+        {false && (() => {
+          const PAGE_SIZE = 18;
+          const totalPages = Math.ceil(history.length / PAGE_SIZE);
+          const safeHistPage = Math.min(histPage, totalPages - 1);
+          const pageItems = histOpen ? history.slice(safeHistPage * PAGE_SIZE, safeHistPage * PAGE_SIZE + PAGE_SIZE) : [];
+
+          return (
+            <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
+              <div className="p-5 lg:p-7">
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+                    onClick={() => { setHistOpen((o) => !o); setHistPage(0); }}
+                    className="flex items-center gap-2 text-lg font-semibold text-ink dark:text-slate-200"
+                  >
+                    历史记录 <span className="text-sm font-normal text-slate-400">({history.length})</span>
+                    <svg
+                      width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"
+                      className={`text-slate-400 transition-transform ${histOpen ? "rotate-180" : ""}`}
+                    >
+                      <polyline points="6 9 12 15 18 9" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearH}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-500 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300 dark:hover:bg-slate-600"
+                  >
+                    清空
+            </button>
+          </div>
+
+                {histOpen && (
+                  <>
+                    <div className="mt-4 grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+                      {pageItems.map((item) => {
+                        const on = selected?.id === item.id;
+                        const thumb = item.imageUrls?.[0] || item.imageUrl;
+                        const cnt = item.imageUrls?.length ?? 0;
+                        return (
+                          <div
+                            key={item.id}
+                            className={`group relative cursor-pointer overflow-hidden rounded-xl border-2 transition ${
+                              on ? "border-blue-500 shadow-md shadow-blue-100" : "border-transparent hover:border-blue-200"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              className="block w-full text-left"
+                              onClick={() => { setSelected(on ? null : item); if (!on) setResult(null); }}
+                            >
+                              <div className="relative aspect-square bg-slate-100 dark:bg-slate-700">
+                                <img src={thumb} alt={item.theme} className="h-full w-full object-cover" loading="lazy" />
+                                {on && (
+                                  <div className="absolute inset-0 flex items-center justify-center bg-blue-500/20">
+                                    <span className="rounded bg-blue-600 px-2 py-0.5 text-[10px] font-medium text-white">查看中</span>
+                                  </div>
+                                )}
+                                {cnt > 1 && (
+                                  <span className="absolute left-1 top-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white">{cnt}张</span>
+                                )}
+                              </div>
+                              <div className="bg-white px-2 py-1.5 dark:bg-slate-800">
+                                <p className="truncate text-xs font-medium text-slate-800 dark:text-slate-200">{item.theme}</p>
+                                <p className="text-[10px] text-slate-400">{fmtTime(item.createdAt)}</p>
+                              </div>
+                            </button>
+                            <div className="absolute right-1 top-1 flex gap-1 opacity-0 transition group-hover:opacity-100">
+                              <a href={thumb} download onClick={(e) => e.stopPropagation()} className="flex h-6 w-6 items-center justify-center rounded-md bg-white/90 text-slate-500 shadow backdrop-blur hover:bg-white" title="下载">
+                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
+                                </svg>
+                              </a>
+                              <button type="button" onClick={(e) => { e.stopPropagation(); delH(item.id); }} className="flex h-6 w-6 items-center justify-center rounded-md bg-white/90 text-slate-500 shadow backdrop-blur hover:bg-red-50 hover:text-red-500" title="删除">
+                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                                  <polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                                </svg>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {totalPages > 1 && (
+                      <div className="mt-4 flex items-center justify-center gap-3">
+                        <button
+                          type="button"
+                          disabled={safeHistPage === 0}
+                          onClick={() => setHistPage((p) => Math.max(0, p - 1))}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:bg-slate-50 disabled:opacity-30 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300"
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6" /></svg>
+                        </button>
+                        <span className="text-xs text-slate-500 dark:text-slate-400">{safeHistPage + 1} / {totalPages}</span>
+                        <button
+                          type="button"
+                          disabled={safeHistPage >= totalPages - 1}
+                          onClick={() => setHistPage((p) => Math.min(totalPages - 1, p + 1))}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:bg-slate-50 disabled:opacity-30 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300"
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6" /></svg>
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </section>
+          );
+        })()}
+
+        {/* ── 3. 草图调整 ── */}
+        <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
+          <div className="p-5 lg:p-7">
+            <button type="button" onClick={() => setSec3Open((o) => !o)} className="flex items-center gap-2 text-lg font-semibold text-ink dark:text-slate-200">
+              草图调整 {draftImages.filter(Boolean).length > 0 && <span className="text-sm font-normal text-slate-400">({draftImages.filter(Boolean).length})</span>}
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className={`text-slate-400 transition-transform ${sec3Open ? "rotate-180" : ""}`}><polyline points="6 9 12 15 18 9" /></svg>
+            </button>
+
+            {sec3Open && (
+              <div className="mt-4 space-y-3">
+                {/* Upload drop zone */}
+                <label
+                  className="flex min-h-[80px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-slate-200 bg-slate-50/50 transition hover:border-blue-300 hover:bg-blue-50/30 dark:border-slate-600 dark:bg-slate-700/30 dark:hover:border-blue-500"
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith("image/"));
+                    files.forEach((f) => {
+                      const reader = new FileReader();
+                      reader.onload = () => {
+                        trimToContent(reader.result as string).then((trimmed) => {
+                          setDraftImages((p) => {
+                            const n = [...p];
+                            const goldGi = draftTileTypes.findIndex((t) => t === "gold");
+                            const normalEnd = goldGi >= 0 ? goldGi * 3 : n.length;
+                            const emptyIdx = n.findIndex((v, i) => i < normalEnd && !v);
+                            if (emptyIdx >= 0) { n[emptyIdx] = trimmed; return n; }
+                            const insertAt = goldGi >= 0 ? goldGi * 3 : n.length;
+                            n.splice(insertAt, 0, trimmed);
+                            return n;
+                          });
+                          setDraftChecked((p) => {
+                            const n = [...p];
+                            const goldGi = draftTileTypes.findIndex((t) => t === "gold");
+                            const normalEnd = goldGi >= 0 ? goldGi * 3 : n.length;
+                            const emptyIdx = draftImages.findIndex((v, i) => i < normalEnd && !v);
+                            if (emptyIdx >= 0) { if (n.length <= emptyIdx) n.push(false); return n; }
+                            const insertAt = goldGi >= 0 ? goldGi * 3 : n.length;
+                            n.splice(insertAt, 0, false);
+                            return n;
+                          });
+                        });
+                      };
+                      reader.readAsDataURL(f);
+                    });
+                  }}
+                >
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-slate-400"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                  <span className="text-xs text-slate-400">拖拽图片到此处，或点击上传</span>
+                  <input type="file" accept="image/*" multiple className="hidden" onChange={(e) => {
+                    const files = Array.from(e.target.files ?? []);
+                    files.forEach((f) => {
+                      const reader = new FileReader();
+                      reader.onload = () => {
+                        trimToContent(reader.result as string).then((trimmed) => {
+                          setDraftImages((p) => {
+                            const n = [...p];
+                            const goldGi = draftTileTypes.findIndex((t) => t === "gold");
+                            const normalEnd = goldGi >= 0 ? goldGi * 3 : n.length;
+                            const emptyIdx = n.findIndex((v, i) => i < normalEnd && !v);
+                            if (emptyIdx >= 0) { n[emptyIdx] = trimmed; return n; }
+                            const insertAt = goldGi >= 0 ? goldGi * 3 : n.length;
+                            n.splice(insertAt, 0, trimmed); return n;
+                          });
+                          setDraftChecked((p) => {
+                            const n = [...p];
+                            const goldGi = draftTileTypes.findIndex((t) => t === "gold");
+                            const normalEnd = goldGi >= 0 ? goldGi * 3 : n.length;
+                            const emptyIdx = draftImages.findIndex((v, i) => i < normalEnd && !v);
+                            if (emptyIdx >= 0) { if (n.length <= emptyIdx) n.push(false); return n; }
+                            const insertAt = goldGi >= 0 ? goldGi * 3 : n.length;
+                            n.splice(insertAt, 0, false); return n;
+                          });
+                        });
+                      };
+                      reader.readAsDataURL(f);
+                    });
+                    e.target.value = "";
+                  }} />
+                </label>
+
+                {/* Mahjong draft grid with drag & drop */}
+                {draftImages.length > 0 && (() => {
+                  // Find the last group that has at least one icon
+                  let lastFilledGroup = -1;
+                  for (let i = draftImages.length - 1; i >= 0; i--) {
+                    if (draftImages[i]) { lastFilledGroup = Math.floor(i / 3); break; }
+                  }
+                  const showGroups = Math.max(lastFilledGroup + 1, draftTileTypes.length);
+
+                  return (
+                    <>
+                      <div className="rounded-lg p-2" style={{ backgroundColor: "#1b4840" }}>
+                        <div className="grid grid-cols-4 gap-x-2 gap-y-1.5">
+                          {Array.from({ length: showGroups }, (_, gi) => {
+                            const isGold = draftTileTypes[gi] === "gold";
+                            const tileImg = isGold ? "/mahjong/tile-gold.png" : "/mahjong/tile-normal.png";
+                            return (
+                              <div key={gi} className="group/grp relative flex flex-col items-start">
+                                <span className="text-[8px] leading-none text-white/40">{gi + 1}</span>
+                                <button type="button" title="删除此组" onClick={(e) => {
+                                  e.stopPropagation();
+                                  pushDraftUndo();
+                                  const base = gi * 3;
+                                  setDraftImages((p) => { const n = [...p]; n.splice(base, 3); return n; });
+                                  setDraftChecked((p) => { const n = [...p]; n.splice(base, 3); return n; });
+                                  setDraftTileTypes((p) => { const n = [...p]; n.splice(gi, 1); return n; });
+                                }}
+                                  className="absolute -right-1 -top-1 z-10 hidden h-4 w-4 items-center justify-center rounded-full bg-red-500 text-white shadow group-hover/grp:flex">
+                                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                                </button>
+                                <div className="flex gap-px">
+                                  {[0, 1, 2].map((si) => {
+                                    const slotIdx = gi * 3 + si;
+                                    const hasIcon = slotIdx < draftImages.length && !!draftImages[slotIdx];
+                                    const on = hasIcon && draftChecked[slotIdx];
+                                    return (
+                                      <div
+                                        key={si}
+                                        className={`relative overflow-hidden rounded transition ${on ? "ring-2 ring-blue-400" : ""}`}
+                                        style={{ width: "clamp(48px, 10vw, 90px)" }}
+                                        onDragOver={(e) => { e.preventDefault(); e.currentTarget.style.outline = "2px solid #60a5fa"; }}
+                                        onDragLeave={(e) => { e.currentTarget.style.outline = ""; }}
+                                        onDrop={(e) => {
+                                          e.preventDefault();
+                                          e.currentTarget.style.outline = "";
+                                          const fromIdx = parseInt(e.dataTransfer.getData("text/plain"), 10);
+                                          if (isNaN(fromIdx) || fromIdx === slotIdx) return;
+                                          // Swap only icon images between slots (tile type stays)
+                                          setDraftImages((prev) => {
+                                            const next = [...prev];
+                                            while (next.length <= Math.max(fromIdx, slotIdx)) next.push("");
+                                            const temp = next[fromIdx];
+                                            next[fromIdx] = next[slotIdx] || "";
+                                            next[slotIdx] = temp;
+                                            return next;
+                                          });
+                                          setDraftChecked((prev) => {
+                                            const next = [...prev];
+                                            while (next.length <= Math.max(fromIdx, slotIdx)) next.push(false);
+                                            const temp = next[fromIdx];
+                                            next[fromIdx] = next[slotIdx] ?? false;
+                                            next[slotIdx] = temp;
+                                            return next;
+                                          });
+                                        }}
+                                        onClick={() => { if (hasIcon) setDraftChecked((p) => p.map((v, j) => j === slotIdx ? !v : v)); }}
+                                      >
+                                        <img src={tileImg} alt="" className="block w-full" draggable={false} />
+                                        {hasIcon && (
+                                          <div
+                                            className="absolute left-[1%] right-[9%] top-[1%] bottom-[9%] flex items-center justify-center p-[6%] cursor-grab active:cursor-grabbing"
+                                            draggable
+                                            onDragStart={(e) => {
+                                              e.dataTransfer.setData("text/plain", String(slotIdx));
+                                              e.dataTransfer.effectAllowed = "move";
+                                            }}
+                                          >
+                                            <img src={draftImages[slotIdx]} alt="" className="max-h-full max-w-full object-contain pointer-events-none" draggable={false} />
+                                          </div>
+                                        )}
+                                        {on && (
+                                          <span className="absolute right-0.5 top-0.5 flex h-3 w-3 items-center justify-center rounded-sm bg-blue-500">
+                                            <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                                          </span>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                          {/* Add group button */}
+                          <div className="flex flex-col items-start">
+                            <span className="text-[8px] leading-none text-transparent">+</span>
+                            <div className="flex gap-px">
+                              <button type="button" onClick={() => {
+                                const insertAt = draftTileTypes.findIndex((t) => t === "gold");
+                                const pos = insertAt < 0 ? draftTileTypes.length : insertAt;
+                                setDraftTileTypes((p) => [...p.slice(0, pos), "normal", ...p.slice(pos)]);
+                                setDraftImages((p) => { const n = [...p]; n.splice(pos * 3, 0, "", "", ""); return n; });
+                                setDraftChecked((p) => { const n = [...p]; n.splice(pos * 3, 0, false, false, false); return n; });
+                              }}
+                                className="flex flex-col items-center justify-center rounded border border-dashed border-white/30 text-white/40 transition hover:border-white/60 hover:text-white/70"
+                                style={{ width: "clamp(48px, 10vw, 90px)", aspectRatio: "0.82" }}
+                                title="添加普通麻将组">
+                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                                <span className="mt-1 text-[10px]">普通</span>
+                              </button>
+                              <button type="button" onClick={() => {
+                                setDraftTileTypes((p) => [...p, "gold"]);
+                                setDraftImages((p) => [...p, "", "", ""]);
+                                setDraftChecked((p) => [...p, false, false, false]);
+                              }}
+                                className="flex flex-col items-center justify-center rounded border border-dashed border-yellow-500/40 text-yellow-500/50 transition hover:border-yellow-400/70 hover:text-yellow-400/80"
+                                style={{ width: "clamp(48px, 10vw, 90px)", aspectRatio: "0.82" }}
+                                title="添加金麻将组">
+                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                                <span className="mt-1 text-[10px]">金牌</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <button type="button" onClick={() => { const all = draftChecked.every(Boolean); setDraftChecked(draftChecked.map(() => !all)); }}
+                            className="text-xs text-slate-500 hover:text-blue-600 dark:text-slate-400">{draftChecked.every(Boolean) ? "取消全选" : "全选"}</button>
+                          <span className="text-xs text-slate-400">已选 {draftChecked.filter((v, i) => v && draftImages[i]).length} / {draftImages.filter(Boolean).length}</span>
+                          <button type="button" onClick={() => {
+                            setDraftImages((p) => p.filter((_, i) => !draftChecked[i]));
+                            setDraftChecked((p) => p.filter((_, i) => !draftChecked[i]));
+                          }} disabled={!draftChecked.some(Boolean)} className="text-xs text-red-400 hover:text-red-600 disabled:opacity-30">删除选中</button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          <button type="button" disabled={draftSorting || draftImages.filter(Boolean).length < 2} onClick={async () => {
+                            setDraftSorting(true);
+                            try {
+                              const items = draftImages.map((img, i) => ({ img, idx: i })).filter((x) => !!x.img);
+                              const apiKey = typeof window !== "undefined" ? localStorage.getItem(API_KEY_STORAGE) : null;
+
+                              // Render a composite screenshot of all icons in a grid
+                              const TILE = 72, PAD = 4, COLS = Math.min(items.length, 9);
+                              const ROWS = Math.ceil(items.length / COLS);
+                              const cw = COLS * TILE + (COLS + 1) * PAD;
+                              const ch = ROWS * TILE + (ROWS + 1) * PAD;
+                              const canvas = document.createElement("canvas");
+                              canvas.width = cw; canvas.height = ch;
+                              const ctx = canvas.getContext("2d")!;
+                              ctx.fillStyle = "#1b4840";
+                              ctx.fillRect(0, 0, cw, ch);
+
+                              // Load all icons and draw them with numbered labels
+                              const loadImg = (src: string) => new Promise<HTMLImageElement | null>((res) => {
+                                const im = new Image(); im.onload = () => res(im); im.onerror = () => res(null); im.src = src;
+                              });
+                              const loaded = await Promise.all(items.map((x) => loadImg(x.img)));
+                              for (let i = 0; i < items.length; i++) {
+                                const col = i % COLS, row = Math.floor(i / COLS);
+                                const x = PAD + col * (TILE + PAD), y = PAD + row * (TILE + PAD);
+                                ctx.fillStyle = "#f0ede6";
+                                ctx.fillRect(x, y, TILE, TILE);
+                                if (loaded[i]) {
+                                  const im = loaded[i]!;
+                                  const scale = Math.min((TILE - 8) / im.width, (TILE - 8) / im.height, 1);
+                                  const dw = im.width * scale, dh = im.height * scale;
+                                  ctx.drawImage(im, x + (TILE - dw) / 2, y + (TILE - dh) / 2, dw, dh);
+                                }
+                                // Draw number label
+                                ctx.fillStyle = "rgba(0,0,0,0.65)";
+                                ctx.fillRect(x, y, 18, 16);
+                                ctx.fillStyle = "#fff";
+                                ctx.font = "bold 11px sans-serif";
+                                ctx.fillText(String(i), x + 3, y + 12);
+                              }
+                              const screenshot = canvas.toDataURL("image/jpeg", 0.8);
+
+                              const res = await fetch("/api/ai", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({
+                                  action: "classify",
+                                  prompt: `这张图包含${items.length}个游戏图标，每个图标左上角有编号（0到${items.length - 1}）。请仔细观察每个图标的内容，按照物品类型（如帽子/头饰、服饰/配饰、食物/饮品、植物、动物、金币/宝藏、工具/武器、装饰品、建筑等）进行分组。同类物品放同一组，每组最多3个。\n\n严格输出JSON：{"groups":[[0,1,2],[3,4],...]}，数字是图标编号。不要解释。`,
+                                  images: [screenshot],
+                                  ...(apiKey ? { apiKey } : {}),
+                                }),
+                              });
+                              if (res.ok) {
+                                const data = await res.json();
+                                const raw = (data.text || "").replace(/^```json\s*|\s*```$/g, "").trim();
+                                const m = raw.indexOf("{");
+                                if (m >= 0) {
+                                  const parsed = JSON.parse(raw.slice(m));
+                                  if (parsed.groups) {
+                                    const newImgs: string[] = [];
+                                    const newChk: boolean[] = [];
+                                    const used = new Set<number>();
+                                    for (const g of parsed.groups) {
+                                      for (const gi of g) {
+                                        if (typeof gi === "number" && gi >= 0 && gi < items.length && !used.has(gi)) {
+                                          newImgs.push(items[gi].img);
+                                          newChk.push(draftChecked[items[gi].idx] ?? false);
+                                          used.add(gi);
+                                        }
+                                      }
+                                      while (newImgs.length % 3 !== 0) { newImgs.push(""); newChk.push(false); }
+                                    }
+                                    items.forEach((x, i) => { if (!used.has(i)) { newImgs.push(x.img); newChk.push(draftChecked[x.idx] ?? false); } });
+                                    setDraftImages(newImgs);
+                                    setDraftChecked(newChk);
+                                  }
+                                }
+                              } else {
+                                const errData = await res.json().catch(() => ({}));
+                                console.error("Auto-sort API error:", errData);
+                              }
+                            } catch (err) { console.error("Auto-sort failed:", err); }
+                            setDraftSorting(false);
+                          }}
+                            className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-600 transition hover:bg-amber-50 disabled:opacity-40 dark:border-amber-500 dark:bg-slate-700 dark:text-amber-300">
+                            {draftSorting ? "排序中…" : "自动排序"}
+                          </button>
+                          <button type="button" onClick={() => {
+                            const imgs = [...draftImages];
+                            const filled = imgs.filter(Boolean);
+                            if (filled.length === 0) return;
+                            // Check if identical to the most recent saved snapshot
+                            if (draftHistory.length > 0) {
+                              const last = draftHistory[0].images;
+                              if (last.length === imgs.length && last.every((v, i) => v === imgs[i])) return;
+                            }
+                            setDraftHistory((p) => [{ images: imgs, tileTypes: [...draftTileTypes], ts: Date.now(), label: `牌组 ${p.length + 1}` }, ...p].slice(0, 20));
+                          }} disabled={draftImages.filter(Boolean).length === 0}
+                            className="rounded-lg border border-green-300 bg-white px-3 py-1.5 text-xs font-medium text-green-600 transition hover:bg-green-50 disabled:opacity-40 dark:border-green-500 dark:bg-slate-700 dark:text-green-300">
+                            保存牌组
+                          </button>
+                          <button type="button" onClick={() => { draftZoomRef.current = 1; draftPanRef.current = { x: 0, y: 0 }; setDraftFullscreen(true); setDraftZoom(1); setDraftPan({ x: 0, y: 0 }); }}
+                            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300">
+                            预览大图
+                          </button>
+                          <button type="button" disabled={draftImages.filter(Boolean).length === 0} onClick={() => exportTilesetPng(draftImages, draftTileTypes)}
+                            className="rounded-lg border border-purple-300 bg-white px-3 py-1.5 text-xs font-medium text-purple-600 transition hover:bg-purple-50 disabled:opacity-40 dark:border-purple-500 dark:bg-slate-700 dark:text-purple-300">
+                            导出牌组
+                          </button>
+                          <button type="button" disabled={!draftChecked.some(Boolean) || refineProcessing} onClick={() => {
+                            const sel = draftImages.filter((_, i) => draftChecked[i]);
+                            if (sel.length === 0) return;
+                            setRefineRetryData(sel);
+                            startRefine(sel);
+                          }}
+                            className="rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 transition hover:bg-blue-50 disabled:opacity-40 dark:border-blue-500 dark:bg-slate-700 dark:text-blue-300">
+                            开始细化
+                          </button>
+                          <button type="button" onClick={async () => {
+                            const sel = draftImages.map((url, i) => draftChecked[i] && url ? { url, idx: i } : null).filter(Boolean) as { url: string; idx: number }[];
+                            if (sel.length === 0) return;
+                            if (sel.length === 1) {
+                              const a = document.createElement("a"); a.href = sel[0].url; a.download = `draft-${sel[0].idx + 1}.png`; a.click();
+                              return;
+                            }
+                            const zip = new JSZip();
+                            for (const { url, idx } of sel) {
+                              const res = await fetch(url);
+                              const blob = await res.blob();
+                              zip.file(`draft-${idx + 1}.png`, blob);
+                            }
+                            const content = await zip.generateAsync({ type: "blob" });
+                            const a = document.createElement("a");
+                            a.href = URL.createObjectURL(content);
+                            a.download = `draft-icons-${sel.length}.zip`;
+                            a.click();
+                            URL.revokeObjectURL(a.href);
+                          }} disabled={!draftChecked.some(Boolean)}
+                            className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-40 dark:bg-blue-500">
+                            下载选中
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
+
+                {/* Draft history — always visible module */}
+                {(() => {
+                  const DHP = 3;
+                  const dhPages = Math.max(1, Math.ceil(draftHistory.length / DHP));
+                  const dhSafe = Math.min(dhPage, dhPages - 1);
+                  const dhSlice = draftHistory.slice(dhSafe * DHP, dhSafe * DHP + DHP);
+                  return (
+                    <div className="rounded-2xl border border-slate-200 bg-slate-50/80 dark:border-slate-600 dark:bg-slate-700/50">
+                      <div className="flex items-center justify-between px-4 py-3">
+                        <button type="button" onClick={() => setDhOpen((o) => !o)} className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                          历史记录 ({draftHistory.length})
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className={`transition-transform ${dhOpen ? "rotate-180" : ""}`}><polyline points="6 9 12 15 18 9"/></svg>
+                        </button>
+                        <div className="flex items-center gap-1.5">
+                          {showUndoClear && draftHistBackup && (
+                            <button type="button" onClick={() => { setDraftHistory(draftHistBackup); setDraftHistBackup(null); setShowUndoClear(false); }}
+                              className="rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-600 hover:bg-amber-100 dark:border-amber-500 dark:bg-amber-900/30 dark:text-amber-400">撤销清空</button>
+                          )}
+                          {draftHistory.length > 0 && !confirmClearDraft && (
+                            <button type="button" onClick={() => setConfirmClearDraft(true)}
+                              className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-400 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-400">清空</button>
+                          )}
+                          {confirmClearDraft && (
+                            <div className="flex items-center gap-1">
+                              <span className="text-[10px] text-red-500">确定清空{draftHistory.length}条？</span>
+                              <button type="button" onClick={() => {
+                                setDraftHistBackup([...draftHistory]);
+                                setShowUndoClear(true);
+                                setDraftHistory([]); setDhPage(0);
+                                setConfirmClearDraft(false);
+                                setTimeout(() => setShowUndoClear(false), 60000);
+                              }}
+                                className="rounded bg-red-500 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-red-600">确定</button>
+                              <button type="button" onClick={() => setConfirmClearDraft(false)}
+                                className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] text-slate-500 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-700">取消</button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      {dhOpen && (draftHistory.length === 0 ? (
+                        <p className="px-4 pb-4 text-center text-[11px] text-slate-400">暂无历史记录</p>
+                      ) : (
+                        <div className="px-3 pb-3">
+                          <div className="grid grid-cols-3 gap-2">
+                            {dhSlice.map((snap) => {
+                              const filled = snap.images.filter(Boolean);
+                              const groups = Math.max(Math.ceil(filled.length / 3), (snap.tileTypes?.length ?? 0));
+                              return (
+                                <div key={snap.ts} className="flex aspect-square flex-col rounded-lg border border-slate-200 bg-white p-1.5 dark:border-slate-600 dark:bg-slate-700">
+                                  {/* Mini mahjong preview — scrollable, with group numbers */}
+                                  <div className="mb-1 flex-1 cursor-pointer overflow-y-auto overflow-x-hidden rounded p-1 transition hover:ring-2 hover:ring-blue-400" style={{ backgroundColor: "#1b4840" }}
+                                    onClick={(e) => { if ((e.target as HTMLElement).closest("[data-noclk]")) return; hpZoomRef.current = 1; hpPanRef.current = { x: 0, y: 0 }; setHpZoom(1); setHpPan({ x: 0, y: 0 }); setHistPreview(snap); }}>
+                                    <div className="grid grid-cols-4 gap-x-1 gap-y-0.5">
+                                      {Array.from({ length: groups }, (_, gi) => {
+                                        const tileImg = snap.tileTypes?.[gi] === "gold" ? "/mahjong/tile-gold.png" : "/mahjong/tile-normal.png";
+                                        return (
+                                          <div key={gi} className="flex flex-col">
+                                            <span className="text-[6px] leading-none text-white/30">{gi + 1}</span>
+                                            <div className="flex gap-px">
+                                              {[0, 1, 2].map((si) => {
+                                                const idx = gi * 3 + si;
+                                                const icon = idx < filled.length ? filled[idx] : "";
+                                                return (
+                                                  <div key={si} className="relative flex-1">
+                                                    <img src={tileImg} alt="" className="block w-full" draggable={false} />
+                                                    {icon && (
+                                                      <div className="absolute left-[1%] right-[9%] top-[1%] bottom-[9%] flex items-center justify-center p-[4%]">
+                                                        <img src={icon} alt="" className="max-h-full max-w-full object-contain" draggable={false} />
+                                                      </div>
+                                                    )}
+                                                  </div>
+                                                );
+                                              })}
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                  {editingHistTs === snap.ts ? (
+                                    <input type="text" autoFocus value={editingHistLabel}
+                                      onChange={(e) => setEditingHistLabel(e.target.value)}
+                                      onBlur={() => {
+                                        const val = editingHistLabel.trim();
+                                        if (val) setDraftHistory((p) => p.map((s) => s.ts === snap.ts ? { ...s, label: val } : s));
+                                        setEditingHistTs(null);
+                                      }}
+                                      onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") setEditingHistTs(null); }}
+                                      className="w-full rounded border border-blue-300 px-1 py-0 text-[10px] font-medium text-slate-700 outline-none dark:border-blue-500 dark:bg-slate-600 dark:text-slate-200" />
+                                  ) : (
+                                    <p className="truncate text-[10px] font-medium text-slate-700 dark:text-slate-200 cursor-text"
+                                      onDoubleClick={() => { setEditingHistTs(snap.ts); setEditingHistLabel(snap.label); }}>
+                                      {snap.label}
+                                    </p>
+                                  )}
+                                  <p className="text-[9px] text-slate-400">{filled.length}张 · {fmtTime(snap.ts)}</p>
+                                  <div className="mt-auto flex gap-1 pt-1">
+                                    <button type="button" onClick={() => restoreSnapshot(snap)}
+                                      className="flex-1 rounded border border-blue-200 py-0.5 text-[9px] text-blue-500 hover:bg-blue-50 dark:border-blue-500 dark:text-blue-400">
+                                      编辑
+                                    </button>
+                                    <button type="button" onClick={() => {
+                                      if (!window.confirm(`确定删除"${snap.label}"？`)) return;
+                                      setDraftHistory((p) => p.filter((s) => s.ts !== snap.ts));
+                                    }}
+                                      className="rounded border border-red-200 px-1 py-0.5 text-[9px] text-red-400 hover:bg-red-50 dark:border-red-500 dark:text-red-400">
+                                      ×
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {dhPages > 1 && (
+                            <div className="mt-2 flex items-center justify-center gap-2">
+                              <button type="button" disabled={dhSafe === 0} onClick={() => setDhPage((p) => Math.max(0, p - 1))}
+                                className="flex h-5 w-5 items-center justify-center rounded border border-slate-200 text-slate-400 disabled:opacity-30 dark:border-slate-600">
+                                <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                              </button>
+                              <span className="text-[10px] text-slate-400">{dhSafe + 1}/{dhPages}</span>
+                              <button type="button" disabled={dhSafe >= dhPages - 1} onClick={() => setDhPage((p) => Math.min(dhPages - 1, p + 1))}
+                                className="flex h-5 w-5 items-center justify-center rounded border border-slate-200 text-slate-400 disabled:opacity-30 dark:border-slate-600">
+                                <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* ── 4. 细化输出 ── */}
+        <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
+          <div className="p-5 lg:p-7">
+            <button type="button" onClick={() => setSec4Open((o) => !o)} className="flex items-center gap-2 text-lg font-semibold text-ink dark:text-slate-200">
+              细化输出 {refineItems.length > 0 && <span className="text-sm font-normal text-slate-400">({refineItems.length})</span>}
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className={`text-slate-400 transition-transform ${sec4Open ? "rotate-180" : ""}`}><polyline points="6 9 12 15 18 9" /></svg>
+            </button>
+
+            {sec4Open && (
+              <div className="mt-4 space-y-3">
+                {(refineProcessing || refineProgress) && (
+                  <div className="rounded-xl border border-blue-100 bg-blue-50/60 p-3 dark:border-slate-600 dark:bg-slate-700/50">
+                    <div className="mb-1.5 flex items-center justify-between text-xs">
+                      <span className="font-medium text-slate-600 dark:text-slate-300">{refineProgress}</span>
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-blue-700 dark:text-blue-300">{refinePct}%</span>
+                        {refineProcessing && (
+                          <button type="button" onClick={() => refineAbort.current?.abort()}
+                            className="rounded bg-red-500 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-red-600">取消</button>
+                        )}
+                        {!refineProcessing && refineRetryData && (
+                          <button type="button" onClick={() => startRefine(refineRetryData)}
+                            className="rounded bg-blue-500 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-blue-600">重试</button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="h-2 overflow-hidden rounded-full bg-white dark:bg-slate-600">
+                      <div className="h-full rounded-full bg-gradient-to-r from-blue-500 to-cyan-400 transition-all duration-500" style={{ width: `${refinePct}%` }} />
+                    </div>
+                  </div>
+                )}
+
+                {refineItems.length > 0 && (
+                  <>
+                    <div className="grid grid-cols-4 gap-2 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8">
+                      {refineItems.map((item, i) => (
+                        <button key={i} type="button" onClick={() => setRefineChecked((p) => p.map((v, j) => j === i ? !v : v))}
+                          className={`relative overflow-hidden rounded-lg border-2 transition ${refineChecked[i] ? "border-blue-500 shadow-md" : "border-slate-200 dark:border-slate-600"}`}>
+                          <img src={item.original} alt={`细化${i + 1}`} className="w-full object-contain" />
+                          <span className={`absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded text-[8px] ${refineChecked[i] ? "bg-blue-500 text-white" : "bg-black/20 text-white/70"}`}>
+                            {refineChecked[i] ? <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg> : ""}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <button type="button" onClick={() => { const all = refineChecked.every(Boolean); setRefineChecked(refineChecked.map(() => !all)); }}
+                          className="text-xs text-slate-500 hover:text-blue-600 dark:text-slate-400">{refineChecked.every(Boolean) ? "取消全选" : "全选"}</button>
+                        <span className="text-xs text-slate-400">已选 {refineChecked.filter(Boolean).length}</span>
+                        <button type="button" onClick={() => {
+                          setRefineItems((p) => p.filter((_, i) => !refineChecked[i]));
+                          setRefineChecked((p) => p.filter((_, i) => !refineChecked[i]));
+                        }} disabled={!refineChecked.some(Boolean)} className="text-xs text-red-400 hover:text-red-600 disabled:opacity-30">删除选中</button>
+                      </div>
+                      <div className="flex gap-1.5">
+                        <button type="button" onClick={() => {
+                          refineItems.forEach((item, i) => { if (!refineChecked[i]) return; const a = document.createElement("a"); a.href = item.original; a.download = item.origFile || `refined-${i + 1}.png`; a.click(); });
+                        }} disabled={!refineChecked.some(Boolean)}
+                          className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-40 dark:bg-blue-500">
+                          下载原图
+                        </button>
+                        <button type="button" onClick={() => {
+                          refineItems.forEach((item, i) => { if (!refineChecked[i]) return; const a = document.createElement("a"); a.href = item.cutout; a.download = item.cutFile || `refined-cutout-${i + 1}.png`; a.click(); });
+                        }} disabled={!refineChecked.some(Boolean)}
+                          className="rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 transition hover:bg-blue-50 disabled:opacity-40 dark:border-blue-500 dark:bg-slate-700 dark:text-blue-300">
+                          下载抠图
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      </main>
+
+      {/* ── Draft Fullscreen Mahjong Preview ── */}
+      {draftFullscreen && draftImages.length > 0 && (() => {
+        const groupCount = Math.max(Math.ceil(draftImages.length / 3), draftTileTypes.length);
+        return (
+          <div className="fixed inset-0 z-50 flex flex-col bg-black/95 backdrop-blur-sm cursor-pointer" onClick={() => setDraftFullscreen(false)}>
+            <div className="flex shrink-0 items-center justify-between px-4 py-3">
+              <button type="button" onClick={(e) => { e.stopPropagation(); setDraftFullscreen(false); }} className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/80 transition hover:bg-white/20 hover:text-white" title="关闭">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+              <span className="text-xs text-white/50">{Math.round(draftZoom * 100)}% · 滚轮缩放 · 拖拽平移</span>
+              <button type="button" onClick={(e) => { e.stopPropagation(); exportTilesetPng(draftImages, draftTileTypes); }}
+                className="rounded-full bg-white/10 px-3 py-1.5 text-xs text-white/80 transition hover:bg-white/20 hover:text-white">
+                导出大图
+              </button>
+            </div>
+            <div ref={draftContainerRef} className="relative min-h-0 flex-1 overflow-hidden"
+              onWheel={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const rect = e.currentTarget.getBoundingClientRect();
+                // Mouse position in container space
+                const mx = e.clientX - rect.left;
+                const my = e.clientY - rect.top;
+                // Read current values from refs (synchronous, no stale closures)
+                const oldZoom = draftZoomRef.current;
+                const oldPan = draftPanRef.current;
+                const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+                const newZoom = Math.min(Math.max(oldZoom * factor, 0.3), 5);
+                // Point on the content under the mouse: contentPt = (mouse - pan) / zoom
+                // After zoom, we want the same content point under the mouse:
+                // mouse = contentPt * newZoom + newPan  =>  newPan = mouse - contentPt * newZoom
+                const contentX = (mx - oldPan.x) / oldZoom;
+                const contentY = (my - oldPan.y) / oldZoom;
+                const newPan = {
+                  x: mx - contentX * newZoom,
+                  y: my - contentY * newZoom,
+                };
+                draftZoomRef.current = newZoom;
+                draftPanRef.current = newPan;
+                setDraftZoom(newZoom);
+                setDraftPan(newPan);
+              }}
+              onMouseDown={(e) => {
+                if (e.button !== 1) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const startX = e.clientX, startY = e.clientY;
+                const startPan = { ...draftPanRef.current };
+                const onMove = (ev: MouseEvent) => {
+                  ev.preventDefault();
+                  const np = { x: startPan.x + ev.clientX - startX, y: startPan.y + ev.clientY - startY };
+                  draftPanRef.current = np;
+                  setDraftPan(np);
+                };
+                const onUp = () => { window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); };
+                window.addEventListener("mousemove", onMove);
+                window.addEventListener("mouseup", onUp);
+              }}
+              onContextMenu={(e) => e.preventDefault()}
+            >
+              <div ref={draftContentRef} className="absolute" style={{ transformOrigin: "0 0", transform: `translate(${draftPan.x}px, ${draftPan.y}px) scale(${draftZoom})` }}>
+                <div className="inline-flex flex-wrap gap-x-6 gap-y-3 rounded-lg p-4" style={{ backgroundColor: "#1b4840", maxWidth: 1100 }}>
+                    {Array.from({ length: groupCount }, (_, gi) => {
+                      const tileImg = draftTileTypes[gi] === "gold" ? "/mahjong/tile-gold.png" : "/mahjong/tile-normal.png";
+                      return (
+                        <div key={gi} className="flex flex-col items-start">
+                          <span className="text-[10px] leading-none text-white/40">{gi + 1}</span>
+                          <div className="flex gap-px">
+                            {[0, 1, 2].map((si) => {
+                              const slotIdx = gi * 3 + si;
+                              const hasIcon = slotIdx < draftImages.length && !!draftImages[slotIdx];
+                              return (
+                                <div key={si} className="relative" style={{ width: 80 }}>
+                                  <img src={tileImg} alt="" className="block w-full" draggable={false} />
+                                  {hasIcon && (
+                                    <div className="absolute left-[1%] right-[9%] top-[1%] bottom-[9%] flex items-center justify-center p-[6%]">
+                                      <img src={draftImages[slotIdx]} alt="" className="max-h-full max-w-full object-contain" draggable={false} />
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── History Snapshot Preview ── */}
+      {histPreview && (() => {
+        const filled = histPreview.images.filter(Boolean);
+        const hpTypes = histPreview.tileTypes ?? [];
+        const groupCount = Math.max(Math.ceil(histPreview.images.length / 3), hpTypes.length);
+        return (
+          <div className="fixed inset-0 z-50 flex flex-col bg-black/95 backdrop-blur-sm cursor-pointer" onClick={() => setHistPreview(null)}>
+            <div className="flex shrink-0 items-center justify-between px-4 py-3">
+              <button type="button" onClick={(e) => { e.stopPropagation(); setHistPreview(null); }} className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/80 transition hover:bg-white/20 hover:text-white" title="关闭">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+              <span className="text-xs text-white/50">{histPreview.label} · {filled.length} 张 · {fmtTime(histPreview.ts)} · {Math.round(hpZoom * 100)}%</span>
+              <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                <button type="button" onClick={() => exportTilesetPng(histPreview.images, histPreview.tileTypes ?? [])}
+                  className="rounded-full bg-white/10 px-3 py-1.5 text-xs text-white/80 transition hover:bg-white/20 hover:text-white">
+                  导出大图
+                </button>
+                <button type="button" onClick={() => { restoreSnapshot(histPreview); setHistPreview(null); }}
+                  className="rounded-full bg-white/10 px-3 py-1.5 text-xs text-white/80 transition hover:bg-white/20 hover:text-white">
+                  替换当前牌组
+                </button>
+              </div>
+            </div>
+            <div ref={hpContainerRef} className="relative min-h-0 flex-1 overflow-hidden"
+              onWheel={(e) => {
+                e.preventDefault(); e.stopPropagation();
+                const rect = e.currentTarget.getBoundingClientRect();
+                const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+                const oldZ = hpZoomRef.current, oldP = hpPanRef.current;
+                const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+                const nz = Math.min(Math.max(oldZ * factor, 0.3), 5);
+                const cx = (mx - oldP.x) / oldZ, cy = (my - oldP.y) / oldZ;
+                const np = { x: mx - cx * nz, y: my - cy * nz };
+                hpZoomRef.current = nz; hpPanRef.current = np;
+                setHpZoom(nz); setHpPan(np);
+              }}
+              onMouseDown={(e) => {
+                if (e.button !== 1) return;
+                e.preventDefault(); e.stopPropagation();
+                const sx = e.clientX, sy = e.clientY, sp = { ...hpPanRef.current };
+                const onMove = (ev: MouseEvent) => { ev.preventDefault(); const np = { x: sp.x + ev.clientX - sx, y: sp.y + ev.clientY - sy }; hpPanRef.current = np; setHpPan(np); };
+                const onUp = () => { window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); };
+                window.addEventListener("mousemove", onMove); window.addEventListener("mouseup", onUp);
+              }}
+              onContextMenu={(e) => e.preventDefault()}
+            >
+              <div ref={hpContentRef} className="absolute" style={{ transformOrigin: "0 0", transform: `translate(${hpPan.x}px, ${hpPan.y}px) scale(${hpZoom})` }}>
+                <div className="inline-flex flex-wrap gap-x-6 gap-y-3 rounded-lg p-4" style={{ backgroundColor: "#1b4840", maxWidth: 1100 }}>
+                  {Array.from({ length: groupCount }, (_, gi) => {
+                    const tileImg = hpTypes[gi] === "gold" ? "/mahjong/tile-gold.png" : "/mahjong/tile-normal.png";
+                    return (
+                      <div key={gi} className="flex flex-col items-start">
+                        <span className="text-[10px] leading-none text-white/40">{gi + 1}</span>
+                        <div className="flex gap-px">
+                          {[0, 1, 2].map((si) => {
+                            const slotIdx = gi * 3 + si;
+                            const icon = slotIdx < histPreview.images.length ? histPreview.images[slotIdx] : "";
+                            return (
+                              <div key={si} className="relative" style={{ width: 80 }}>
+                                <img src={tileImg} alt="" className="block w-full" draggable={false} />
+                                {icon && (
+                                  <div className="absolute left-[1%] right-[9%] top-[1%] bottom-[9%] flex items-center justify-center p-[6%]">
+                                    <img src={icon} alt="" className="max-h-full max-w-full object-contain" draggable={false} />
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── Fullscreen Lightbox ── */}
+      {lightbox && (() => {
+        const ci = lightbox.idx;
+        // Show individual tile if available, otherwise original image
+        const tileList = visibleTiles.length > 0 ? visibleTiles : imgs;
+        const cutTileList = visibleCutTiles.length > 0 ? visibleCutTiles : cuts;
+        const showUrl = cutTileList[ci] || tileList[ci] || imgs[ci] || "";
+        const origTileUrl = tileList[ci] || imgs[ci] || "";
+        const total = tileList.length || imgs.length;
+        if (!showUrl) return null;
+        return (
+          <div className="fixed inset-0 z-50 flex flex-col bg-black/95 backdrop-blur-sm cursor-pointer" onClick={closeLightbox}>
+            <div className="flex shrink-0 items-center justify-between px-4 py-3">
+              <button type="button" onClick={(e) => { e.stopPropagation(); closeLightbox(); }} className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/80 transition hover:bg-white/20 hover:text-white" title="关闭">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+              <div className="flex gap-2" onClick={(e) => e.stopPropagation()}>
+                <a href={origTileUrl} download={`icon-${ci + 1}.png`} className="rounded-full bg-white/10 px-3 py-1.5 text-xs text-white/80 transition hover:bg-white/20 hover:text-white">下载原图</a>
+                {cutTileList[ci] && <a href={cutTileList[ci]} download={`icon-cutout-${ci + 1}.png`} className="rounded-full bg-white/10 px-3 py-1.5 text-xs text-white/80 transition hover:bg-white/20 hover:text-white">下载抠图</a>}
+              </div>
+            </div>
+            <div className="flex min-h-0 flex-1 items-center justify-center px-4">
+              <img src={showUrl} alt={`预览 ${ci + 1}`} className="max-h-full max-w-full object-contain" />
+            </div>
+            {total > 1 && (
+              <div className="flex shrink-0 items-center justify-center gap-4 py-4">
+                <button type="button" onClick={(e) => { e.stopPropagation(); setLightbox({ idx: (ci - 1 + total) % total }); }} className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/80 transition hover:bg-white/20 hover:text-white">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6" /></svg>
+                </button>
+                <span className="min-w-[48px] text-center text-sm text-white/70">{ci + 1} / {total}</span>
+                <button type="button" onClick={(e) => { e.stopPropagation(); setLightbox({ idx: (ci + 1) % total }); }} className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/80 transition hover:bg-white/20 hover:text-white">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6" /></svg>
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+    </div>
+  );
+}

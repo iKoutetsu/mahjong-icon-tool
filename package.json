@@ -1,0 +1,41 @@
+{
+  "name": "design-ref-studio",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --hostname 0.0.0.0",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint",
+    "dev:stable:start": "pm2 start ecosystem.config.cjs --only design-ref-studio-dev --update-env",
+    "dev:stable:stop": "pm2 delete design-ref-studio-dev",
+    "dev:stable:restart": "pm2 restart design-ref-studio-dev --update-env",
+    "dev:stable:logs": "pm2 logs design-ref-studio-dev --lines 120",
+    "dev:stable:status": "pm2 status",
+    "prod:stable:start": "pm2 start ecosystem.config.cjs --only design-ref-studio-prod --update-env",
+    "prod:stable:stop": "pm2 delete design-ref-studio-prod",
+    "health:check": "powershell -ExecutionPolicy Bypass -File ./scripts/health-check.ps1"
+  },
+  "dependencies": {
+    "ag-psd": "^30.1.0",
+    "jszip": "^3.10.1",
+    "next": "^14.2.0",
+    "openai": "^4.52.0",
+    "react": "^18.2.0",
+    "react-colorful": "^5.6.1",
+    "react-dom": "^18.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/react": "^18.2.0",
+    "@types/react-dom": "^18.2.0",
+    "autoprefixer": "^10.4.0",
+    "eslint": "^8.0.0",
+    "eslint-config-next": "^14.2.0",
+    "playwright": "^1.59.1",
+    "pm2": "^6.0.14",
+    "postcss": "^8.4.0",
+    "tailwindcss": "^3.4.0",
+    "typescript": "^5.0.0"
+  }
+}
