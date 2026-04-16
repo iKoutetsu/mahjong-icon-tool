@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getGeminiModel, getOpenAICompatibleClient, getOpenAITextModel } from "@/lib/openai-client";
+import { getOpenAICompatibleClient, getOpenAITextModel } from "@/lib/openai-client";
 
 export async function POST(req: NextRequest) {
   try {
@@ -35,7 +35,7 @@ export async function POST(req: NextRequest) {
       if (!client || !classifyPrompt) return NextResponse.json({ error: "缺少参数" }, { status: 400 });
 
       const completion = await client.chat.completions.create({
-        model: getGeminiModel(),
+        model: getOpenAITextModel(),
         temperature: 0.3,
         messages: [
           {

@@ -24,7 +24,7 @@ const HISTORY_STORAGE = "theme-icon-generator-history";
 const PREV_ELEMENTS_STORAGE = "theme-icon-generator-prev-elements";
 const MAX_HISTORY = 50;
 
-const COUNT_OPTIONS = [1, 2, 3, 4] as const;
+const COUNT_OPTIONS = [1, 2, 3] as const;
 const STYLE_OPTIONS = [
   { id: 1, name: "节日麻将风格", hint: "麻将牌底 + 图标嵌入" },
   { id: 2, name: "合成物风格", hint: "直接展示图标" },
@@ -65,7 +65,17 @@ type DraftSnapshot = { images: string[]; ts: number; label: string; tileTypes?: 
 // IndexedDB helpers for draft history (localStorage can't hold base64 images)
 const IDB_NAME = "design-ref-studio";
 const IDB_STORE = "draft-history";
-const IDB_KEY = "snapshots";
+
+function getUserIDBKey(): string {
+  if (typeof window === "undefined") return "snapshots";
+  const key = localStorage.getItem(DAVINCI_API_KEY_STORAGE)?.trim();
+  if (!key) return "snapshots";
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    hash = ((hash << 5) - hash + key.charCodeAt(i)) | 0;
+  }
+  return `snapshots_${(hash >>> 0).toString(36)}`;
+}
 
 function openIDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -80,12 +90,24 @@ async function loadDraftHistoryAsync(): Promise<DraftSnapshot[]> {
   if (typeof window === "undefined") return [];
   try {
     const db = await openIDB();
-    return new Promise((resolve) => {
+    const idbKey = getUserIDBKey();
+    const data: DraftSnapshot[] = await new Promise((resolve) => {
       const tx = db.transaction(IDB_STORE, "readonly");
-      const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+      const req = tx.objectStore(IDB_STORE).get(idbKey);
       req.onsuccess = () => resolve(req.result ?? []);
       req.onerror = () => resolve([]);
     });
+    if (data.length > 0) return data;
+    if (idbKey !== "snapshots") {
+      const legacy: DraftSnapshot[] = await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, "readonly");
+        const req = tx.objectStore(IDB_STORE).get("snapshots");
+        req.onsuccess = () => resolve(req.result ?? []);
+        req.onerror = () => resolve([]);
+      });
+      if (legacy.length > 0) return legacy;
+    }
+    return [];
   } catch { return []; }
 }
 
@@ -93,9 +115,26 @@ async function saveDraftHistoryAsync(items: DraftSnapshot[]) {
   if (typeof window === "undefined") return;
   try {
     const db = await openIDB();
-    const tx = db.transaction(IDB_STORE, "readwrite");
-    tx.objectStore(IDB_STORE).put(items.slice(0, 20), IDB_KEY);
+    const idbKey = getUserIDBKey();
+    return new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(items.slice(0, 20), idbKey);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error("IDB transaction aborted"));
+    });
   } catch (e) { console.warn("saveDraftHistory failed:", e); }
+}
+
+function saveDraftHistorySync(items: DraftSnapshot[]) {
+  if (typeof window === "undefined") return;
+  try {
+    const db = (indexedDB.open(IDB_NAME, 1) as any).result;
+    if (!db) return;
+    const idbKey = getUserIDBKey();
+    const tx = db.transaction(IDB_STORE, "readwrite");
+    tx.objectStore(IDB_STORE).put(items.slice(0, 20), idbKey);
+  } catch {}
 }
 
 function fmtTime(ts: number) {
@@ -138,7 +177,7 @@ export default function Home() {
   const draftUndoStack = useRef<DraftUndoEntry[]>([]);
   const pushDraftUndo = useCallback(() => {
     draftUndoStack.current.push({ images: [...draftImages], checked: [...draftChecked], tileTypes: [...draftTileTypes] });
-    if (draftUndoStack.current.length > 30) draftUndoStack.current.shift();
+    if (draftUndoStack.current.length > 200) draftUndoStack.current.shift();
   }, [draftImages, draftChecked, draftTileTypes]);
   const popDraftUndo = useCallback(() => {
     const entry = draftUndoStack.current.pop();
@@ -168,6 +207,8 @@ export default function Home() {
     setDraftTileTypes(types);
   }, [draftImages, draftTileTypes, draftHistory]);
   const draftHistLoaded = useRef(false);
+  const draftHistoryRef = useRef(draftHistory);
+  draftHistoryRef.current = draftHistory;
   const [draftHistBackup, setDraftHistBackup] = useState<DraftSnapshot[] | null>(null);
   const [showUndoClear, setShowUndoClear] = useState(false);
   const [confirmClearDraft, setConfirmClearDraft] = useState(false);
@@ -206,7 +247,11 @@ export default function Home() {
   const REFINE_API = "/api/refine";
 
   const exportTilesetPng = useCallback(async (images: string[], tileTypes: ("normal" | "gold")[]) => {
-    const groups = Math.max(Math.ceil(images.length / 3), tileTypes.length);
+    let lastFilledGroup = -1;
+    for (let i = 0; i < images.length; i++) {
+      if (images[i]) lastFilledGroup = Math.floor(i / 3);
+    }
+    const groups = lastFilledGroup + 1;
     if (groups === 0) return;
     const loadImg = (src: string) => new Promise<HTMLImageElement | null>((res) => {
       if (!src) { res(null); return; }
@@ -268,7 +313,21 @@ export default function Home() {
     if (typeof window === "undefined") return;
     const s = localStorage.getItem(THEME_STORAGE);
     if (s) setTheme(s);
-    setHistory(loadHistory());
+    const raw = loadHistory();
+    if (raw.length > 0) {
+      Promise.all(raw.map(async (item) => {
+        const url = item.imageUrls?.[0] || item.imageUrl;
+        if (!url) return false;
+        try {
+          const res = await fetch(url, { method: "HEAD" });
+          return res.ok;
+        } catch { return false; }
+      })).then((valid) => {
+        const cleaned = raw.filter((_, i) => valid[i]);
+        if (cleaned.length < raw.length) saveHistory(cleaned);
+        setHistory(cleaned);
+      });
+    }
     setPrevElements(loadPrevElements());
     const dm = localStorage.getItem("dark-mode");
     if (dm === "true") setDark(true);
@@ -292,7 +351,24 @@ export default function Home() {
       if (loaded.length > 0) setDraftHistory(loaded);
       draftHistLoaded.current = true;
     });
-    return () => { cancelled = true; draftHistLoaded.current = false; };
+    const onBeforeUnload = () => {
+      if (draftHistLoaded.current && draftHistoryRef.current.length > 0) {
+        saveDraftHistorySync(draftHistoryRef.current);
+      }
+    };
+    const onVisChange = () => {
+      if (document.visibilityState === "hidden" && draftHistLoaded.current) {
+        saveDraftHistoryAsync(draftHistoryRef.current);
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    document.addEventListener("visibilitychange", onVisChange);
+    return () => {
+      cancelled = true;
+      draftHistLoaded.current = false;
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      document.removeEventListener("visibilitychange", onVisChange);
+    };
   }, []);
   const prevCount = useMemo(() => {
     const key = theme.trim();
@@ -490,47 +566,46 @@ export default function Home() {
     let cancelled = false;
 
     function findGapSplits(profile: number[], count: number, total: number): number[] {
-      // profile[i] = whiteness ratio for row/col i
-      // find `count` best gap positions to divide into count+1 bands
-      const minGap = Math.floor(total * 0.02);
-      // find gap regions: contiguous stretches where whiteness > threshold
-      const thresh = 0.75;
-      const gaps: { start: number; end: number; score: number }[] = [];
-      let gs = -1;
-      for (let i = 0; i < profile.length; i++) {
-        if (profile[i] >= thresh) {
-          if (gs < 0) gs = i;
-        } else {
-          if (gs >= 0) {
-            const len = i - gs;
-            if (len >= minGap) {
-              const score = profile.slice(gs, i).reduce((a, b) => a + b, 0);
-              gaps.push({ start: gs, end: i, score });
+      const minGap = Math.floor(total * 0.015);
+      const margin = Math.floor(total * 0.06);
+      const thresholds = [0.75, 0.6, 0.45, 0.3];
+
+      for (const thresh of thresholds) {
+        const gaps: { start: number; end: number; score: number; center: number }[] = [];
+        let gs = -1;
+        for (let i = 0; i < profile.length; i++) {
+          if (profile[i] >= thresh) {
+            if (gs < 0) gs = i;
+          } else {
+            if (gs >= 0) {
+              if (i - gs >= minGap) {
+                const score = profile.slice(gs, i).reduce((a, b) => a + b, 0);
+                gaps.push({ start: gs, end: i, score, center: Math.round((gs + i) / 2) });
+              }
+              gs = -1;
             }
-            gs = -1;
           }
         }
-      }
-      if (gs >= 0) {
-        const len = profile.length - gs;
-        if (len >= minGap) {
+        if (gs >= 0 && profile.length - gs >= minGap) {
           const score = profile.slice(gs).reduce((a, b) => a + b, 0);
-          gaps.push({ start: gs, end: profile.length, score });
+          gaps.push({ start: gs, end: profile.length, score, center: Math.round((gs + profile.length) / 2) });
+        }
+
+        const inner = gaps.filter((g) => g.start > margin && g.end < total - margin);
+        inner.sort((a, b) => b.score - a.score);
+        const picks = inner.slice(0, count).sort((a, b) => a.start - b.start);
+
+        if (picks.length === count) {
+          const splitPoints = picks.map((g) => g.center);
+          const bandSize = total / (count + 1);
+          const reasonable = splitPoints.every((p, i) => {
+            const expected = bandSize * (i + 1);
+            return Math.abs(p - expected) < bandSize * 0.45;
+          });
+          if (reasonable) return splitPoints;
         }
       }
 
-      // Remove edge gaps (top/bottom/left/right margins)
-      const margin = Math.floor(total * 0.08);
-      const inner = gaps.filter((g) => g.start > margin && g.end < total - margin);
-
-      // Sort by score (widest whitest gaps first) and pick `count`
-      inner.sort((a, b) => b.score - a.score);
-      const picks = inner.slice(0, count).sort((a, b) => a.start - b.start);
-
-      if (picks.length === count) {
-        return picks.map((g) => Math.round((g.start + g.end) / 2));
-      }
-      // Fallback: equal division
       return Array.from({ length: count }, (_, i) => Math.round((total * (i + 1)) / (count + 1)));
     }
 
@@ -566,10 +641,13 @@ export default function Home() {
 
     function splitWithBands(img: HTMLImageElement, rowBands: number[], colBands: number[], trimAlpha: boolean): string[] {
       const tiles: string[] = [];
-      for (let r = 0; r < 3; r++) {
-        for (let c = 0; c < 3; c++) {
+      const rows = rowBands.length - 1;
+      const cols = colBands.length - 1;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
           const sx = colBands[c], sy = rowBands[r];
           const sw = colBands[c + 1] - sx, sh = rowBands[r + 1] - sy;
+          if (sw <= 0 || sh <= 0) { tiles.push(""); continue; }
           const cv = document.createElement("canvas");
           cv.width = sw; cv.height = sh;
           cv.getContext("2d")!.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
@@ -730,7 +808,8 @@ export default function Home() {
       }
       setRefinePct(5);
       const res = await fetch(REFINE_API, { method: "POST", body: fd, signal: ac.signal });
-        const data = await res.json();
+      if (!res.ok) throw new Error(`服务端错误 (${res.status})`);
+      const data = await res.json();
       if (!data.success) throw new Error(data.error || "提交失败");
       const tasks = data.tasks as { promptId?: string; error?: string }[];
       setRefinePct(10);
@@ -931,7 +1010,7 @@ export default function Home() {
                   <label className="mb-1.5 block text-sm font-medium text-slate-700">
                     生成张数 <span className="font-normal text-slate-400">（每张含 9 个图标）</span>
                   </label>
-                  <div className="grid grid-cols-4 gap-2.5">
+                  <div className="grid grid-cols-3 gap-2.5">
                     {COUNT_OPTIONS.map((n) => (
                       <button
                         key={n}
@@ -1271,8 +1350,13 @@ export default function Home() {
                             // 3) If still more to place, insert new slots before gold groups
                             if (queue.length > 0) {
                               const insertAt = firstGoldGi >= 0 ? firstGoldGi * 3 : nextImgs.length;
+                              while (queue.length % 3 !== 0) queue.push("");
                               nextImgs.splice(insertAt, 0, ...queue);
                               nextChk.splice(insertAt, 0, ...new Array(queue.length).fill(false));
+                              if (firstGoldGi >= 0) {
+                                const newGroupCount = queue.length / 3;
+                                nextTypes.splice(firstGoldGi, 0, ...new Array(newGroupCount).fill("normal" as const));
+                              }
                             }
 
                             // 4) Remove trailing empty normal groups (keep gold groups)
@@ -1303,6 +1387,8 @@ export default function Home() {
                               }
                             }
 
+                            const totalGroups = Math.ceil(nextImgs.length / 3);
+                            while (nextTypes.length < totalGroups) nextTypes.push("normal");
                             setDraftImages(nextImgs);
                             setDraftChecked(nextChk);
                             setDraftTileTypes(nextTypes);
@@ -1334,118 +1420,6 @@ export default function Home() {
           </div>}
         </section>
 
-        {/* History section removed — now inside 草图设计 left panel */}
-        {false && (() => {
-          const PAGE_SIZE = 18;
-          const totalPages = Math.ceil(history.length / PAGE_SIZE);
-          const safeHistPage = Math.min(histPage, totalPages - 1);
-          const pageItems = histOpen ? history.slice(safeHistPage * PAGE_SIZE, safeHistPage * PAGE_SIZE + PAGE_SIZE) : [];
-
-          return (
-            <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
-              <div className="p-5 lg:p-7">
-          <div className="flex items-center justify-between">
-            <button
-              type="button"
-                    onClick={() => { setHistOpen((o) => !o); setHistPage(0); }}
-                    className="flex items-center gap-2 text-lg font-semibold text-ink dark:text-slate-200"
-                  >
-                    历史记录 <span className="text-sm font-normal text-slate-400">({history.length})</span>
-                    <svg
-                      width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"
-                      className={`text-slate-400 transition-transform ${histOpen ? "rotate-180" : ""}`}
-                    >
-                      <polyline points="6 9 12 15 18 9" />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={clearH}
-                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-500 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300 dark:hover:bg-slate-600"
-                  >
-                    清空
-            </button>
-          </div>
-
-                {histOpen && (
-                  <>
-                    <div className="mt-4 grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
-                      {pageItems.map((item) => {
-                        const on = selected?.id === item.id;
-                        const thumb = item.imageUrls?.[0] || item.imageUrl;
-                        const cnt = item.imageUrls?.length ?? 0;
-                        return (
-                          <div
-                            key={item.id}
-                            className={`group relative cursor-pointer overflow-hidden rounded-xl border-2 transition ${
-                              on ? "border-blue-500 shadow-md shadow-blue-100" : "border-transparent hover:border-blue-200"
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              className="block w-full text-left"
-                              onClick={() => { setSelected(on ? null : item); if (!on) setResult(null); }}
-                            >
-                              <div className="relative aspect-square bg-slate-100 dark:bg-slate-700">
-                                <img src={thumb} alt={item.theme} className="h-full w-full object-cover" loading="lazy" />
-                                {on && (
-                                  <div className="absolute inset-0 flex items-center justify-center bg-blue-500/20">
-                                    <span className="rounded bg-blue-600 px-2 py-0.5 text-[10px] font-medium text-white">查看中</span>
-                                  </div>
-                                )}
-                                {cnt > 1 && (
-                                  <span className="absolute left-1 top-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white">{cnt}张</span>
-                                )}
-                              </div>
-                              <div className="bg-white px-2 py-1.5 dark:bg-slate-800">
-                                <p className="truncate text-xs font-medium text-slate-800 dark:text-slate-200">{item.theme}</p>
-                                <p className="text-[10px] text-slate-400">{fmtTime(item.createdAt)}</p>
-                              </div>
-                            </button>
-                            <div className="absolute right-1 top-1 flex gap-1 opacity-0 transition group-hover:opacity-100">
-                              <a href={thumb} download onClick={(e) => e.stopPropagation()} className="flex h-6 w-6 items-center justify-center rounded-md bg-white/90 text-slate-500 shadow backdrop-blur hover:bg-white" title="下载">
-                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
-                                </svg>
-                              </a>
-                              <button type="button" onClick={(e) => { e.stopPropagation(); delH(item.id); }} className="flex h-6 w-6 items-center justify-center rounded-md bg-white/90 text-slate-500 shadow backdrop-blur hover:bg-red-50 hover:text-red-500" title="删除">
-                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                                  <polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                                </svg>
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {totalPages > 1 && (
-                      <div className="mt-4 flex items-center justify-center gap-3">
-                        <button
-                          type="button"
-                          disabled={safeHistPage === 0}
-                          onClick={() => setHistPage((p) => Math.max(0, p - 1))}
-                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:bg-slate-50 disabled:opacity-30 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300"
-                        >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6" /></svg>
-                        </button>
-                        <span className="text-xs text-slate-500 dark:text-slate-400">{safeHistPage + 1} / {totalPages}</span>
-                        <button
-                          type="button"
-                          disabled={safeHistPage >= totalPages - 1}
-                          onClick={() => setHistPage((p) => Math.min(totalPages - 1, p + 1))}
-                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:bg-slate-50 disabled:opacity-30 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300"
-                        >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6" /></svg>
-                        </button>
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-            </section>
-          );
-        })()}
 
         {/* ── 3. 草图调整 ── */}
         <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
@@ -1575,7 +1549,7 @@ export default function Home() {
                                           e.currentTarget.style.outline = "";
                                           const fromIdx = parseInt(e.dataTransfer.getData("text/plain"), 10);
                                           if (isNaN(fromIdx) || fromIdx === slotIdx) return;
-                                          // Swap only icon images between slots (tile type stays)
+                                          pushDraftUndo();
                                           setDraftImages((prev) => {
                                             const next = [...prev];
                                             while (next.length <= Math.max(fromIdx, slotIdx)) next.push("");
@@ -1603,6 +1577,12 @@ export default function Home() {
                                             onDragStart={(e) => {
                                               e.dataTransfer.setData("text/plain", String(slotIdx));
                                               e.dataTransfer.effectAllowed = "move";
+                                              const ghost = new Image();
+                                              ghost.src = draftImages[slotIdx];
+                                              ghost.style.cssText = "position:fixed;top:-9999px;max-width:64px;max-height:64px";
+                                              document.body.appendChild(ghost);
+                                              e.dataTransfer.setDragImage(ghost, 32, 32);
+                                              requestAnimationFrame(() => ghost.remove());
                                             }}
                                           >
                                             <img src={draftImages[slotIdx]} alt="" className="max-h-full max-w-full object-contain pointer-events-none" draggable={false} />
@@ -1658,18 +1638,37 @@ export default function Home() {
                             className="text-xs text-slate-500 hover:text-blue-600 dark:text-slate-400">{draftChecked.every(Boolean) ? "取消全选" : "全选"}</button>
                           <span className="text-xs text-slate-400">已选 {draftChecked.filter((v, i) => v && draftImages[i]).length} / {draftImages.filter(Boolean).length}</span>
                           <button type="button" onClick={() => {
-                            setDraftImages((p) => p.filter((_, i) => !draftChecked[i]));
-                            setDraftChecked((p) => p.filter((_, i) => !draftChecked[i]));
+                            pushDraftUndo();
+                            const keep = draftChecked.map((c) => !c);
+                            const newImgs = draftImages.filter((_, i) => keep[i]);
+                            const newChk = draftChecked.filter((_, i) => keep[i]);
+                            while (newImgs.length % 3 !== 0) { newImgs.push(""); newChk.push(false); }
+                            const newGroupCount = newImgs.length / 3;
+                            const goldCount = draftTileTypes.filter((t) => t === "gold").length;
+                            const normalCount = Math.max(0, newGroupCount - goldCount);
+                            const newTypes: ("normal" | "gold")[] = [
+                              ...new Array(normalCount).fill("normal" as const),
+                              ...new Array(goldCount).fill("gold" as const),
+                            ];
+                            setDraftImages(newImgs);
+                            setDraftChecked(newChk);
+                            setDraftTileTypes(newTypes);
                           }} disabled={!draftChecked.some(Boolean)} className="text-xs text-red-400 hover:text-red-600 disabled:opacity-30">删除选中</button>
                         </div>
                         <div className="flex flex-wrap gap-1.5">
                           <button type="button" disabled={draftSorting || draftImages.filter(Boolean).length < 2} onClick={async () => {
                             setDraftSorting(true);
                             try {
-                              const items = draftImages.map((img, i) => ({ img, idx: i })).filter((x) => !!x.img);
+                              const firstGoldGi = draftTileTypes.findIndex((t) => t === "gold");
+                              const normalEnd = firstGoldGi >= 0 ? firstGoldGi * 3 : draftImages.length;
+                              const normalSlice = draftImages.slice(0, normalEnd);
+                              const goldSlice = firstGoldGi >= 0 ? draftImages.slice(normalEnd) : [];
+                              const goldChkSlice = firstGoldGi >= 0 ? draftChecked.slice(normalEnd) : [];
+
+                              const items = normalSlice.map((img, i) => ({ img, idx: i })).filter((x) => !!x.img);
+                              if (items.length < 2) { setDraftSorting(false); return; }
                               const apiKey = typeof window !== "undefined" ? localStorage.getItem(API_KEY_STORAGE) : null;
 
-                              // Render a composite screenshot of all icons in a grid
                               const TILE = 72, PAD = 4, COLS = Math.min(items.length, 9);
                               const ROWS = Math.ceil(items.length / COLS);
                               const cw = COLS * TILE + (COLS + 1) * PAD;
@@ -1680,7 +1679,6 @@ export default function Home() {
                               ctx.fillStyle = "#1b4840";
                               ctx.fillRect(0, 0, cw, ch);
 
-                              // Load all icons and draw them with numbered labels
                               const loadImg = (src: string) => new Promise<HTMLImageElement | null>((res) => {
                                 const im = new Image(); im.onload = () => res(im); im.onerror = () => res(null); im.src = src;
                               });
@@ -1696,7 +1694,6 @@ export default function Home() {
                                   const dw = im.width * scale, dh = im.height * scale;
                                   ctx.drawImage(im, x + (TILE - dw) / 2, y + (TILE - dh) / 2, dw, dh);
                                 }
-                                // Draw number label
                                 ctx.fillStyle = "rgba(0,0,0,0.65)";
                                 ctx.fillRect(x, y, 18, 16);
                                 ctx.fillStyle = "#fff";
@@ -1710,7 +1707,7 @@ export default function Home() {
                                 headers: { "Content-Type": "application/json" },
                                 body: JSON.stringify({
                                   action: "classify",
-                                  prompt: `这张图包含${items.length}个游戏图标，每个图标左上角有编号（0到${items.length - 1}）。请仔细观察每个图标的内容，按照物品类型（如帽子/头饰、服饰/配饰、食物/饮品、植物、动物、金币/宝藏、工具/武器、装饰品、建筑等）进行分组。同类物品放同一组，每组最多3个。\n\n严格输出JSON：{"groups":[[0,1,2],[3,4],...]}，数字是图标编号。不要解释。`,
+                                  prompt: `图中${items.length}个图标（编号0-${items.length - 1}），按类型分组，每组最多3个。输出JSON：{"groups":[[0,1,2],[3,4],...]}`,
                                   images: [screenshot],
                                   ...(apiKey ? { apiKey } : {}),
                                 }),
@@ -1722,22 +1719,30 @@ export default function Home() {
                                 if (m >= 0) {
                                   const parsed = JSON.parse(raw.slice(m));
                                   if (parsed.groups) {
-                                    const newImgs: string[] = [];
-                                    const newChk: boolean[] = [];
+                                    pushDraftUndo();
+                                    const sortedImgs: string[] = [];
+                                    const sortedChk: boolean[] = [];
                                     const used = new Set<number>();
                                     for (const g of parsed.groups) {
                                       for (const gi of g) {
                                         if (typeof gi === "number" && gi >= 0 && gi < items.length && !used.has(gi)) {
-                                          newImgs.push(items[gi].img);
-                                          newChk.push(draftChecked[items[gi].idx] ?? false);
+                                          sortedImgs.push(items[gi].img);
+                                          sortedChk.push(draftChecked[items[gi].idx] ?? false);
                                           used.add(gi);
                                         }
                                       }
-                                      while (newImgs.length % 3 !== 0) { newImgs.push(""); newChk.push(false); }
+                                      while (sortedImgs.length % 3 !== 0) { sortedImgs.push(""); sortedChk.push(false); }
                                     }
-                                    items.forEach((x, i) => { if (!used.has(i)) { newImgs.push(x.img); newChk.push(draftChecked[x.idx] ?? false); } });
-                                    setDraftImages(newImgs);
-                                    setDraftChecked(newChk);
+                                    items.forEach((x, i) => { if (!used.has(i)) { sortedImgs.push(x.img); sortedChk.push(draftChecked[x.idx] ?? false); } });
+                                    while (sortedImgs.length % 3 !== 0) { sortedImgs.push(""); sortedChk.push(false); }
+                                    const normalGroupCount = sortedImgs.length / 3;
+                                    const newTypes: ("normal" | "gold")[] = [
+                                      ...new Array(normalGroupCount).fill("normal" as const),
+                                      ...draftTileTypes.filter((t) => t === "gold"),
+                                    ];
+                                    setDraftImages([...sortedImgs, ...goldSlice]);
+                                    setDraftChecked([...sortedChk, ...goldChkSlice]);
+                                    setDraftTileTypes(newTypes);
                                   }
                                 }
                               } else {
@@ -1749,6 +1754,11 @@ export default function Home() {
                           }}
                             className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-600 transition hover:bg-amber-50 disabled:opacity-40 dark:border-amber-500 dark:bg-slate-700 dark:text-amber-300">
                             {draftSorting ? "排序中…" : "自动排序"}
+                          </button>
+                          <button type="button" disabled={draftUndoStack.current.length === 0} onClick={() => popDraftUndo()}
+                            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 disabled:opacity-40 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300"
+                            title="撤回上一步 (Ctrl+Z)">
+                            ↩ 撤回
                           </button>
                           <button type="button" onClick={() => {
                             const imgs = [...draftImages];
