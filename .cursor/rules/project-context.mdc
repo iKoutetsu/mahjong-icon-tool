@@ -1,0 +1,45 @@
+---
+description: 节日麻将图标生成器项目上下文，所有对话自动加载
+alwaysApply: true
+---
+
+# 节日麻将图标生成器
+
+## 项目简介
+
+输入节日主题（如"圣诞节""春节"），AI 生成卡通图标并排列到麻将牌组上。支持预览、拖拽调整、自动分类、导出大图。
+
+## 技术栈
+
+- **框架**: Next.js 14 App Router + React 18 + TypeScript
+- **样式**: Tailwind CSS（暗色模式 `darkMode: "class"`）
+- **AI 文本**: OpenAI 兼容接口（Gemini），配置在 `src/lib/openai-client.ts`
+- **AI 生图**: DaVinci Nano Pro（图生图 + 智能抠图）
+- **实时通信**: SSE（Server-Sent Events）
+- **数据存储**: localStorage（设置/历史）、IndexedDB（牌组历史）
+- **打包下载**: JSZip
+
+## 关键文件
+
+| 文件 | 说明 |
+|------|------|
+| `src/app/page.tsx` | 主界面，单页应用所有 UI 逻辑 |
+| `src/components/ApiKeySetting.tsx` | API Key 管理组件（存 localStorage） |
+| `src/app/api/theme-icons/route.ts` | 主题图标生成 SSE 接口（拆词→生图→抠图） |
+| `src/app/api/ai/route.ts` | AI 分类/排序接口 |
+| `src/app/api/refine/route.ts` | 精修服务代理 |
+| `src/app/merge-studio/theme-icon-prompts.ts` | 提示词模板与参考图路径 |
+| `src/lib/openai-client.ts` | OpenAI 兼容客户端封装 |
+
+## 工作流
+
+```
+主题输入 → 关键词拆解(AI) → 生图(DaVinci) → 抠图 → 切图(前端) → 麻将牌排列 → 导出
+```
+
+## 开发约定
+
+- API Key 不写在代码或 `.env` 提交中，通过前端 `ApiKeySetting` 组件管理存入 localStorage
+- `.env` 已被 `.gitignore` 忽略，本地需从 `.env.example` 复制
+- 启动命令: `npm run dev`（默认绑定 `0.0.0.0`，局域网可访问）
+- 路径别名: `@/*` → `./src/*`

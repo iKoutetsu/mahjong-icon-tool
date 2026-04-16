@@ -1,0 +1,18 @@
+---
+description: 编码规范与 Git 协作约定
+alwaysApply: true
+---
+
+# 编码规范
+
+- 使用中文回复
+- TypeScript strict 模式，不使用 `any`
+- 组件用函数式 + Hooks，避免 class 组件
+- Tailwind 优先，避免内联 style
+- 不要添加多余的注释，只在非显而易见的逻辑处加注释
+
+# Git 协作
+
+- commit message 用中文，简明扼要描述改动
+- 格式：`类型：描述`，如 `修复：抠图接口超时处理`、`新增：牌组导出功能`、`优化：切图算法性能`
+- 不提交 `.env`、`node_modules`、`.next`、`generated/` 目录
