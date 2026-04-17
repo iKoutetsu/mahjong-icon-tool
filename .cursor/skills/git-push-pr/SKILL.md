@@ -11,6 +11,7 @@ description: >-
 
 - `gh` CLI installed and authenticated (`gh auth status` to verify)
 - Git configured with user.name and user.email
+- PATH includes Git: prepend `C:\Program Files\Git\cmd;` to `$env:PATH` if needed on Windows
 
 ## Workflow
 
@@ -20,17 +21,16 @@ description: >-
 git status
 git diff --stat
 git log --oneline -5
-git remote -v
 ```
 
 Determine:
 - Which files are changed/untracked
 - Current branch name
-- The upstream repo URL from `origin` remote
+- Whether there are staged or unstaged changes
 
 ### Step 2: Create a new branch for this update
 
-ALWAYS create a new branch with date prefix:
+ALWAYS create a new branch with date prefix for each submission:
 
 ```bash
 git checkout -b update/MMDD-简短描述
@@ -58,18 +58,26 @@ Remove-Item COMMIT_MSG.txt
 
 ### Step 4: Push to remote
 
+Push directly to `origin` (iKoutetsu has write access to the upstream repo):
+
 ```bash
 git push -u origin HEAD
 ```
 
-### Step 5: Create and merge PR
+### Step 5: Create PR with gh CLI
 
 ```bash
-gh pr create --base master --title "PR标题" --body "PR内容"
-gh pr merge --merge
+gh pr create --repo <upstream-owner>/<repo> --head <fork-owner>:<branch> --base master --title "PR标题" --body "PR内容"
 ```
 
-PR body structure:
+Key points:
+- `--repo` targets the **upstream** repository (e.g. `sunliankun123-spec/mahjong-icon-tool`)
+- `--head` is the branch name (since we push directly to upstream, no fork prefix needed)
+- `--base` defaults to `master` unless user specifies otherwise
+- Title and body should be in Chinese, summarizing all changes on the branch
+- Use `git log <base>..HEAD` to collect all commits for the PR body
+
+For the PR body, use this structure:
 
 ```markdown
 ## Summary
@@ -78,7 +86,15 @@ PR body structure:
 - 变更点3
 ```
 
-### Step 6: Switch back to master
+After PR is created, merge it immediately:
+
+```bash
+gh pr merge <pr-number> --repo <upstream-owner>/<repo> --merge
+```
+
+### Step 6: Report result
+
+Print the PR URL and confirm merge status. Then switch local branch back to master and pull latest:
 
 ```bash
 git checkout master
@@ -88,6 +104,6 @@ git pull origin master
 ## Error Handling
 
 - If `gh auth status` fails → run `gh auth login` and guide user through browser auth
-- If push fails with 403 → check permissions or use fork workflow
+- If push fails with 403 → check remote URL and permissions, suggest fork workflow
 - If PR already exists → print existing PR URL with `gh pr list --head <branch>`
 - On PowerShell, avoid bash-style heredocs (`<<EOF`); use temp file approach for commit messages

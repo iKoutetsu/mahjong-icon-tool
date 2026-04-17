@@ -175,17 +175,30 @@ export default function Home() {
   const [draftSorting, setDraftSorting] = useState(false);
   type DraftUndoEntry = { images: string[]; checked: boolean[]; tileTypes: ("normal" | "gold")[] };
   const draftUndoStack = useRef<DraftUndoEntry[]>([]);
+  const draftRedoStack = useRef<DraftUndoEntry[]>([]);
   const pushDraftUndo = useCallback(() => {
     draftUndoStack.current.push({ images: [...draftImages], checked: [...draftChecked], tileTypes: [...draftTileTypes] });
     if (draftUndoStack.current.length > 200) draftUndoStack.current.shift();
+    draftRedoStack.current = [];
   }, [draftImages, draftChecked, draftTileTypes]);
   const popDraftUndo = useCallback(() => {
     const entry = draftUndoStack.current.pop();
     if (!entry) return;
+    draftRedoStack.current.push({ images: [...draftImages], checked: [...draftChecked], tileTypes: [...draftTileTypes] });
+    if (draftRedoStack.current.length > 200) draftRedoStack.current.shift();
     setDraftImages(entry.images);
     setDraftChecked(entry.checked);
     setDraftTileTypes(entry.tileTypes);
-  }, []);
+  }, [draftImages, draftChecked, draftTileTypes]);
+  const popDraftRedo = useCallback(() => {
+    const entry = draftRedoStack.current.pop();
+    if (!entry) return;
+    draftUndoStack.current.push({ images: [...draftImages], checked: [...draftChecked], tileTypes: [...draftTileTypes] });
+    if (draftUndoStack.current.length > 200) draftUndoStack.current.shift();
+    setDraftImages(entry.images);
+    setDraftChecked(entry.checked);
+    setDraftTileTypes(entry.tileTypes);
+  }, [draftImages, draftChecked, draftTileTypes]);
   const [draftHistory, setDraftHistory] = useState<DraftSnapshot[]>([]);
   const restoreSnapshot = useCallback((snap: DraftSnapshot) => {
     // Auto-save current before replacing
@@ -240,8 +253,17 @@ export default function Home() {
   const draftPanRef = useRef({ x: 0, y: 0 });
   const draftContainerRef = useRef<HTMLDivElement>(null);
   const draftContentRef = useRef<HTMLDivElement>(null);
-  // No auto-fill effect - tileTypes managed explicitly by add/import/load actions
-  // Rendering treats undefined tileTypes[gi] as "normal"
+
+  // Color variant (变色牌) section
+  type ColorVarTile = { original: string; cutout?: string };
+  const [colorVarTiles, setColorVarTiles] = useState<ColorVarTile[]>([]);
+  const [colorVarChecked, setColorVarChecked] = useState<boolean[]>([]);
+  const [colorVarProcessing, setColorVarProcessing] = useState(false);
+  const [colorVarProgress, setColorVarProgress] = useState("");
+  const [colorVarPct, setColorVarPct] = useState(0);
+  const [secColorVarOpen, setSecColorVarOpen] = useState(false);
+  const [colorVarPreview, setColorVarPreview] = useState<number | null>(null);
+  const colorVarAbort = useRef<AbortController | null>(null);
 
   // Refine calls go through our proxy to avoid CORS
   const REFINE_API = "/api/refine";
@@ -866,16 +888,18 @@ export default function Home() {
     }
   }, [REFINE_API]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Ctrl+Z undo for draft group delete
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "z" && !e.shiftKey) {
         if (draftUndoStack.current.length > 0) { e.preventDefault(); popDraftUndo(); }
       }
+      if ((e.ctrlKey || e.metaKey) && e.key === "z" && e.shiftKey) {
+        if (draftRedoStack.current.length > 0) { e.preventDefault(); popDraftRedo(); }
+      }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [popDraftUndo]);
+  }, [popDraftUndo, popDraftRedo]);
 
   // Auto-center draft fullscreen on open
   useEffect(() => {
@@ -1205,50 +1229,11 @@ export default function Home() {
             {/* Right - Preview */}
             <div className="flex flex-col">
               <div className="flex h-full min-h-[480px] flex-col rounded-2xl border border-slate-200 bg-gradient-to-b from-white to-blue-50/40 p-4 shadow-inner shadow-blue-50">
-                <div className="mb-3 flex items-center justify-between gap-2">
-                  <p className="text-sm text-slate-500 dark:text-slate-400">
-                    {active
-                      ? `${active.theme} · 参考图生图 · 9图标${multi ? ` · ${imgs.length} 张` : ""}`
-                      : "预览区"}
-                  </p>
-                  {active && (
-                    <div className="flex gap-1.5">
-                      {imgs.map((url, i) => (
-                        <a key={`o${i}`} href={url} download className="rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-700 dark:bg-slate-600 dark:hover:bg-slate-500">
-                          {multi ? `原图${i + 1}` : "下载原图"}
-                        </a>
-                      ))}
-                      {hasCutouts && cuts.map((url, i) => (
-                        <a key={`c${i}`} href={url} download className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200 dark:hover:bg-slate-600">
-                          {multi ? `抠图${i + 1}` : "下载抠图"}
-                        </a>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <div className="mb-3" />
 
                 {active ? (
                   <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-dashed border-blue-200 bg-white dark:border-slate-600 dark:bg-slate-800">
                     {/* Tab bar for multi-image: switch between images */}
-                    {multi && (
-                      <div className="flex shrink-0 gap-1 border-b border-slate-100 px-3 pt-2 dark:border-slate-700">
-                        {imgs.map((_, i) => (
-                          <button key={i} type="button" onClick={() => setTileSource(i)}
-                            className={`rounded-t-lg px-3 py-1.5 text-xs font-medium transition ${tileSource === i ? "bg-blue-50 text-blue-700 dark:bg-slate-700 dark:text-blue-300" : "text-slate-400 hover:text-slate-600 dark:hover:text-slate-300"}`}
-                          >
-                            图{i + 1}
-                          </button>
-                        ))}
-                        <button type="button" onClick={() => openLightbox(tileSource)} className="ml-auto px-2 py-1.5 text-xs text-slate-400 hover:text-blue-600 dark:hover:text-blue-300">
-                          查看原图
-                        </button>
-                      </div>
-                    )}
-                    {!multi && (
-                      <div className="flex shrink-0 justify-end border-b border-slate-100 px-3 pt-2 dark:border-slate-700">
-                        <button type="button" onClick={() => openLightbox(0)} className="px-2 py-1.5 text-xs text-slate-400 hover:text-blue-600 dark:hover:text-blue-300">查看原图</button>
-                      </div>
-                    )}
 
                     {/* Tile grid — mahjong style for style 1, plain for style 2 */}
                     {visibleTiles.length > 0 ? (() => {
@@ -1263,11 +1248,11 @@ export default function Home() {
                                 const displayTile = visibleCutTiles[i] || tile;
                                 return (
                                   <div key={i} className={`relative overflow-hidden rounded-lg transition cursor-pointer ${on ? "ring-2 ring-blue-400 ring-offset-2 ring-offset-[#1b4840]" : ""}`}
-                                    onClick={() => setLightbox({ idx: i })}>
+                                    onClick={() => toggleTile(i)}
+                                    onDoubleClick={() => setLightbox({ idx: i })}>
                                     <img src="/mahjong/tile-normal.png" alt="" className="block w-full" draggable={false} />
                                     <div className="absolute left-[1%] right-[9%] top-[1%] bottom-[9%] flex items-center justify-center p-[6%]"><img src={displayTile} alt={`图标${i + 1}`} className="max-h-full max-w-full object-contain" draggable={false} /></div>
-                                    {/* Checkbox area — hit zone covers top-right quarter */}
-                                    <div className="absolute right-0 top-0 z-10 flex h-[40%] w-[40%] cursor-pointer items-start justify-end p-1" onClick={(e) => { e.stopPropagation(); toggleTile(i); }}>
+                                    <div className="absolute bottom-0 right-0 z-10 flex h-[40%] w-[40%] cursor-pointer items-end justify-end p-1" onClick={(e) => { e.stopPropagation(); toggleTile(i); }}>
                                       <span className={`flex h-5 w-5 items-center justify-center rounded-full text-[10px] font-medium shadow transition ${on ? "bg-blue-500 text-white" : "bg-black/30 text-white/80"}`}>
                                         {on ? <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg> : i + 1}
                                       </span>
@@ -1288,9 +1273,10 @@ export default function Home() {
                               const on = tileChecked[gi];
                               return (
                                 <div key={i} className={`relative overflow-hidden rounded-xl border-2 cursor-pointer transition ${on ? "border-blue-500 shadow-md shadow-blue-200 dark:shadow-blue-500/20" : "border-slate-200 dark:border-slate-600"}`}
-                                  onClick={() => setLightbox({ idx: i })}>
+                                  onClick={() => toggleTile(i)}
+                                  onDoubleClick={() => setLightbox({ idx: i })}>
                                   <img src={tile} alt={`图标${i + 1}`} className="w-full object-contain" />
-                                  <div className="absolute right-0 top-0 z-10 flex h-[40%] w-[40%] cursor-pointer items-start justify-end p-1" onClick={(e) => { e.stopPropagation(); toggleTile(i); }}>
+                                  <div className="absolute bottom-0 right-0 z-10 flex h-[40%] w-[40%] cursor-pointer items-end justify-end p-1" onClick={(e) => { e.stopPropagation(); toggleTile(i); }}>
                                     <span className={`flex h-5 w-5 items-center justify-center rounded-full text-[10px] shadow transition ${on ? "bg-blue-500 text-white" : "bg-black/20 text-white/70 dark:bg-white/10"}`}>
                                       {on ? <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg> : i + 1}
                                     </span>
@@ -1317,6 +1303,19 @@ export default function Home() {
                           </button>
                           <span className="text-xs text-slate-400">已选 {selectedCount}</span>
                         </div>
+                        {multi && (
+                          <div className="flex items-center gap-2">
+                            <button type="button" disabled={tileSource <= 0} onClick={() => setTileSource((s) => Math.max(0, s - 1))}
+                              className="flex h-6 w-6 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-100 hover:text-slate-600 disabled:opacity-30 dark:hover:bg-slate-700">
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                            </button>
+                            <span className="text-[11px] text-slate-400">{tileSource + 1}/{imgs.length}</span>
+                            <button type="button" disabled={tileSource >= imgs.length - 1} onClick={() => setTileSource((s) => Math.min(imgs.length - 1, s + 1))}
+                              className="flex h-6 w-6 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-100 hover:text-slate-600 disabled:opacity-30 dark:hover:bg-slate-700">
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                            </button>
+                          </div>
+                        )}
                         <div className="flex gap-1.5">
                           <button type="button" onClick={() => {
                             const flatOrig = allTiles.flat();
@@ -1396,10 +1395,6 @@ export default function Home() {
                           }} disabled={selectedCount === 0}
                             className="rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 transition hover:bg-blue-50 disabled:opacity-40 dark:border-blue-500 dark:bg-slate-700 dark:text-blue-300 dark:hover:bg-slate-600">
                             导入草图调整
-                          </button>
-                          <button type="button" onClick={downloadSelectedTiles} disabled={selectedCount === 0}
-                            className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-40 dark:bg-blue-500 dark:hover:bg-blue-600">
-                            下载选中
                           </button>
                         </div>
                       </div>
@@ -1755,11 +1750,6 @@ export default function Home() {
                             className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-600 transition hover:bg-amber-50 disabled:opacity-40 dark:border-amber-500 dark:bg-slate-700 dark:text-amber-300">
                             {draftSorting ? "排序中…" : "自动排序"}
                           </button>
-                          <button type="button" disabled={draftUndoStack.current.length === 0} onClick={() => popDraftUndo()}
-                            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 disabled:opacity-40 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300"
-                            title="撤回上一步 (Ctrl+Z)">
-                            ↩ 撤回
-                          </button>
                           <button type="button" onClick={() => {
                             const imgs = [...draftImages];
                             const filled = imgs.filter(Boolean);
@@ -1790,6 +1780,79 @@ export default function Home() {
                           }}
                             className="rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-medium text-blue-600 transition hover:bg-blue-50 disabled:opacity-40 dark:border-blue-500 dark:bg-slate-700 dark:text-blue-300">
                             开始细化
+                          </button>
+                          <button type="button" disabled={!draftChecked.some((v, i) => v && draftImages[i]) || colorVarProcessing} onClick={async () => {
+                            const selIdx = draftImages.findIndex((url, i) => draftChecked[i] && url);
+                            if (selIdx < 0) return;
+                            const imgUrl = draftImages[selIdx];
+                            const davinciKey = localStorage.getItem(DAVINCI_API_KEY_STORAGE)?.trim();
+                            if (!davinciKey) { alert("请先登录 DaVinci API Key"); return; }
+                            setColorVarTiles([]);
+                            setColorVarChecked([]);
+                            setColorVarProcessing(true);
+                            setColorVarProgress("提交变色任务…");
+                            setColorVarPct(0);
+                            setSecColorVarOpen(true);
+                            const ac = new AbortController();
+                            colorVarAbort.current = ac;
+                            try {
+                              let dataUrl = imgUrl;
+                              if (!imgUrl.startsWith("data:")) {
+                                const r = await fetch(imgUrl);
+                                const blob = await r.blob();
+                                dataUrl = await new Promise<string>((res) => { const rd = new FileReader(); rd.onload = () => res(rd.result as string); rd.readAsDataURL(blob); });
+                              }
+                              const res = await fetch("/api/color-variant", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ imageDataUrl: dataUrl, davinciApiKey: davinciKey }),
+                                signal: ac.signal,
+                              });
+                              if (!res.ok) throw new Error("变色牌请求失败");
+                              const reader = res.body!.getReader();
+                              const dec = new TextDecoder();
+                              let buf = "";
+                              while (true) {
+                                const { done, value } = await reader.read();
+                                if (done) break;
+                                buf += dec.decode(value, { stream: true });
+                                const parts = buf.split("\n\n");
+                                buf = parts.pop() || "";
+                                for (const part of parts) {
+                                  const evMatch = part.match(/^event:\s*(.+)$/m);
+                                  const dataMatch = part.match(/^data:\s*(.+)$/m);
+                                  if (!evMatch || !dataMatch) continue;
+                                  const ev = evMatch[1], d = JSON.parse(dataMatch[1]);
+                                  if (ev === "progress") { setColorVarProgress(d.label || ""); setColorVarPct(d.percent || 0); }
+                                  if (ev === "tile") {
+                                    setColorVarTiles((p) => [...p, { original: d.original, cutout: d.cutout }]);
+                                    setColorVarChecked((p) => [...p, false]);
+                                  }
+                                  if (ev === "done") {
+                                    setColorVarPct(100); setColorVarProgress("完成");
+                                    setColorVarTiles((prevTiles) => {
+                                      const indexed = prevTiles.map((t, i) => ({ t, i }));
+                                      indexed.sort((a, b) => (a.t.cutout ? 0 : 1) - (b.t.cutout ? 0 : 1));
+                                      const order = indexed.map((x) => x.i);
+                                      setColorVarChecked((prevChk) => order.map((oi) => prevChk[oi] ?? false));
+                                      return indexed.map((x) => x.t);
+                                    });
+                                  }
+                                  if (ev === "error") throw new Error(d.message);
+                                }
+                              }
+                            } catch (err) {
+                              if ((err as Error).name !== "AbortError") {
+                                console.error("变色牌失败:", err);
+                                setColorVarProgress(`失败: ${(err as Error).message}`);
+                              }
+                            } finally {
+                              setColorVarProcessing(false);
+                              colorVarAbort.current = null;
+                            }
+                          }}
+                            className="rounded-lg border border-orange-300 bg-white px-3 py-1.5 text-xs font-medium text-orange-600 transition hover:bg-orange-50 disabled:opacity-40 dark:border-orange-500 dark:bg-slate-700 dark:text-orange-300">
+                            {colorVarProcessing ? "变色中…" : "变色牌"}
                           </button>
                           <button type="button" onClick={async () => {
                             const sel = draftImages.map((url, i) => draftChecked[i] && url ? { url, idx: i } : null).filter(Boolean) as { url: string; idx: number }[];
@@ -1955,6 +2018,110 @@ export default function Home() {
             )}
           </div>
         </section>
+
+        {/* ── 3.5 变色牌 ── */}
+        {(secColorVarOpen || colorVarTiles.length > 0) && (
+          <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
+            <div className="p-5 lg:p-7">
+              <button type="button" onClick={() => setSecColorVarOpen((o) => !o)} className="flex items-center gap-2 text-lg font-semibold text-ink dark:text-slate-200">
+                变色牌 {colorVarTiles.length > 0 && <span className="text-sm font-normal text-slate-400">({colorVarTiles.length})</span>}
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className={`text-slate-400 transition-transform ${secColorVarOpen ? "rotate-180" : ""}`}><polyline points="6 9 12 15 18 9" /></svg>
+              </button>
+
+              {secColorVarOpen && (
+                <div className="mt-4 space-y-3">
+                  {(colorVarProcessing || colorVarProgress) && (
+                    <div className="rounded-xl border border-orange-100 bg-orange-50/60 p-3 dark:border-slate-600 dark:bg-slate-700/50">
+                      <div className="mb-1 flex items-center justify-between text-xs">
+                        <span className="text-orange-700 dark:text-orange-300">{colorVarProgress}</span>
+                        <span className="text-orange-500">{colorVarPct}%</span>
+                      </div>
+                      <div className="h-1.5 overflow-hidden rounded-full bg-orange-100 dark:bg-slate-600">
+                        <div className="h-full rounded-full bg-orange-500 transition-all" style={{ width: `${colorVarPct}%` }} />
+                      </div>
+                      {colorVarProcessing && (
+                        <button type="button" onClick={() => { colorVarAbort.current?.abort(); setColorVarProcessing(false); }}
+                          className="mt-2 text-[10px] text-red-500 hover:underline">取消</button>
+                      )}
+                    </div>
+                  )}
+
+                  {colorVarTiles.length > 0 && (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-4 gap-2 sm:grid-cols-4 md:grid-cols-8">
+                        {colorVarTiles.map((tile, i) => {
+                          const src = tile.cutout || tile.original;
+                          const on = colorVarChecked[i];
+                          return (
+                            <div key={i} className={`relative cursor-pointer overflow-hidden rounded-xl border-2 transition ${on ? "border-orange-500 shadow-md shadow-orange-200 dark:shadow-orange-500/20" : "border-slate-200 dark:border-slate-600"}`}
+                              onClick={() => setColorVarChecked((p) => { const n = [...p]; n[i] = !n[i]; return n; })}
+                              onDoubleClick={() => setColorVarPreview(i)}>
+                              <img src={src} alt={`变色${i + 1}`} className="w-full object-contain bg-white dark:bg-slate-700" />
+                              {!tile.cutout && (
+                                <span className="absolute left-1 top-1 rounded bg-red-500/80 px-1 py-0.5 text-[9px] text-white">未抠图</span>
+                              )}
+                              <div className="absolute bottom-0 right-0 z-10 flex h-[40%] w-[40%] cursor-pointer items-end justify-end p-1"
+                                onClick={(e) => { e.stopPropagation(); setColorVarChecked((p) => { const n = [...p]; n[i] = !n[i]; return n; }); }}>
+                                <span className={`flex h-5 w-5 items-center justify-center rounded-full text-[10px] shadow transition ${on ? "bg-orange-500 text-white" : "bg-black/20 text-white/70 dark:bg-white/10"}`}>
+                                  {on ? <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg> : i + 1}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button type="button" onClick={() => setColorVarChecked((p) => p.map(() => !p.every(Boolean)))}
+                          className="text-xs text-slate-500 hover:text-orange-600 dark:text-slate-400">{colorVarChecked.every(Boolean) ? "取消全选" : "全选"}</button>
+                        <span className="text-xs text-slate-400">已选 {colorVarChecked.filter(Boolean).length} / {colorVarTiles.length}</span>
+                        <button type="button" disabled={!colorVarChecked.some(Boolean)} onClick={() => {
+                          pushDraftUndo();
+                          const selected = colorVarTiles.filter((_, i) => colorVarChecked[i]).map((t) => t.cutout || t.original);
+                          const existing = new Set(draftImages.filter(Boolean));
+                          const newUrls = selected.filter((u) => !existing.has(u));
+                          if (newUrls.length === 0) return;
+                          const newImgs = [...draftImages];
+                          const newChk = [...draftChecked];
+                          let qi = 0;
+                          const firstGold = draftTileTypes.indexOf("gold");
+                          const normalEnd = firstGold >= 0 ? firstGold * 3 : newImgs.length;
+                          for (let s = 0; s < normalEnd && qi < newUrls.length; s++) {
+                            if (!newImgs[s]) { newImgs[s] = newUrls[qi]; newChk[s] = false; qi++; }
+                          }
+                          if (qi < newUrls.length) {
+                            const remaining = newUrls.slice(qi);
+                            const extraGroups = Math.ceil(remaining.length / 3);
+                            const insertAt = firstGold >= 0 ? firstGold : draftTileTypes.length;
+                            const extraImgs: string[] = [];
+                            const extraChk: boolean[] = [];
+                            const extraTypes: ("normal" | "gold")[] = [];
+                            for (let g = 0; g < extraGroups; g++) {
+                              for (let s = 0; s < 3; s++) {
+                                const ri = g * 3 + s;
+                                extraImgs.push(ri < remaining.length ? remaining[ri] : "");
+                                extraChk.push(false);
+                              }
+                              extraTypes.push("normal");
+                            }
+                            newImgs.splice(insertAt * 3, 0, ...extraImgs);
+                            newChk.splice(insertAt * 3, 0, ...extraChk);
+                            setDraftTileTypes((p) => { const n = [...p]; n.splice(insertAt, 0, ...extraTypes); return n; });
+                          }
+                          setDraftImages(newImgs);
+                          setDraftChecked(newChk);
+                          setSec3Open(true);
+                        }}
+                          className="rounded-lg border border-orange-300 bg-white px-3 py-1.5 text-xs font-medium text-orange-600 transition hover:bg-orange-50 disabled:opacity-40 dark:border-orange-500 dark:bg-slate-700 dark:text-orange-300">
+                          导入选中到草图调整
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
 
         {/* ── 4. 细化输出 ── */}
         <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
@@ -2206,6 +2373,46 @@ export default function Home() {
                 </div>
               </div>
             </div>
+          </div>
+        );
+      })()}
+
+      {/* ── Color Variant Preview ── */}
+      {colorVarPreview !== null && colorVarTiles[colorVarPreview] && (() => {
+        const ci = colorVarPreview;
+        const tile = colorVarTiles[ci];
+        const src = tile.cutout || tile.original;
+        const total = colorVarTiles.length;
+        return (
+          <div className="fixed inset-0 z-50 flex flex-col bg-black/95 backdrop-blur-sm cursor-pointer" onClick={() => setColorVarPreview(null)}>
+            <div className="flex shrink-0 items-center justify-between px-4 py-3">
+              <button type="button" onClick={(e) => { e.stopPropagation(); setColorVarPreview(null); }} className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/80 transition hover:bg-white/20 hover:text-white" title="关闭">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+              <div className="flex gap-2" onClick={(e) => e.stopPropagation()}>
+                <a href={src} download={`colorvar-${ci + 1}.png`} className="rounded-full bg-white/10 px-3 py-1.5 text-xs text-white/80 transition hover:bg-white/20 hover:text-white">下载</a>
+                <button type="button" onClick={() => { setColorVarChecked((p) => { const n = [...p]; n[ci] = !n[ci]; return n; }); }}
+                  className={`rounded-full px-3 py-1.5 text-xs transition ${colorVarChecked[ci] ? "bg-orange-500 text-white" : "bg-white/10 text-white/80 hover:bg-white/20"}`}>
+                  {colorVarChecked[ci] ? "已选中" : "选中"}
+                </button>
+              </div>
+            </div>
+            <div className="flex min-h-0 flex-1 items-center justify-center px-4">
+              <img src={src} alt={`变色预览 ${ci + 1}`} className="max-h-full max-w-full object-contain" onClick={(e) => e.stopPropagation()} />
+            </div>
+            {total > 1 && (
+              <div className="flex shrink-0 items-center justify-center gap-4 py-4">
+                <button type="button" onClick={(e) => { e.stopPropagation(); setColorVarPreview((ci - 1 + total) % total); }} className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/80 transition hover:bg-white/20 hover:text-white">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6" /></svg>
+                </button>
+                <span className="min-w-[48px] text-center text-sm text-white/70">{ci + 1} / {total}</span>
+                <button type="button" onClick={(e) => { e.stopPropagation(); setColorVarPreview((ci + 1) % total); }} className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/80 transition hover:bg-white/20 hover:text-white">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6" /></svg>
+                </button>
+              </div>
+            )}
           </div>
         );
       })()}
