@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 
 const IMAGE_SERVICE_BASE_URL =
-  process.env.LOCAL_IMAGE_BASE_URL || "http://192.168.10.183:8000";
+  process.env.LOCAL_IMAGE_BASE_URL || "http://davinci.lexinshengwen.com";
 
 export async function GET(req: NextRequest) {
   const taskId = req.nextUrl.searchParams.get("taskId")?.trim();
