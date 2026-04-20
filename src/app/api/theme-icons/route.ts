@@ -1,10 +1,10 @@
 import { NextRequest } from "next/server";
 import { mkdir, readFile, writeFile, access } from "node:fs/promises";
 import path from "node:path";
+import sharp from "sharp";
 import { getGeminiModel, getOpenAICompatibleClient } from "@/lib/openai-client";
 import {
   buildThemeIconPrompt,
-  FIXED_NANO_REFERENCE_PATH,
   MAHJONG_REFERENCE_PATH,
   getSheetAspectRatio,
 } from "@/app/merge-studio/theme-icon-prompts";
@@ -22,12 +22,9 @@ const GENERATED_DIR = path.join(process.cwd(), "generated");
 const ELEMENTS_PER_IMAGE = 9;
 
 const REF_IMAGE_DIR = path.join(process.cwd(), "ref-images");
-const REF_IMAGE_FILES: Record<number, string> = {
-  1: path.basename(MAHJONG_REFERENCE_PATH),
-  2: path.basename(FIXED_NANO_REFERENCE_PATH),
-};
+const REF_IMAGE_FILE = path.basename(MAHJONG_REFERENCE_PATH);
 
-const refImageCache: Record<number, Buffer> = {};
+let refImageCache: Buffer | null = null;
 
 // keyword cache: reuse keywords when image generation fails, skip re-splitting on retry
 const keywordCache = new Map<string, { elements: string[]; ts: number }>();
@@ -69,26 +66,24 @@ function decodeReferenceDataUrl(dataUrl: string) {
   };
 }
 
-async function getRefImage(style: number = 1): Promise<Buffer> {
-  if (refImageCache[style]) return refImageCache[style];
-  const filename = REF_IMAGE_FILES[style] || REF_IMAGE_FILES[1];
-  const filePath = path.join(REF_IMAGE_DIR, filename);
+async function getRefImage(): Promise<Buffer> {
+  if (refImageCache) return refImageCache;
+  const filePath = path.join(REF_IMAGE_DIR, REF_IMAGE_FILE);
   try {
     await access(filePath);
   } catch {
-    throw new Error(`Nano-Pro 固定垫图不存在: ${filePath}，请将图片放到 ref-images/${filename}`);
+    throw new Error(`Nano-Pro 固定垫图不存在: ${filePath}，请将图片放到 ref-images/${REF_IMAGE_FILE}`);
   }
-  refImageCache[style] = await readFile(filePath);
-  console.log(`[getRefImage] 已加载风格${style}参考图: ${filename} (${refImageCache[style].length} bytes)`);
-  return refImageCache[style];
+  refImageCache = await readFile(filePath);
+  console.log(`[getRefImage] 已加载参考图: ${REF_IMAGE_FILE} (${refImageCache.length} bytes)`);
+  return refImageCache;
 }
 
-async function getReferenceImageInput(style: number = 1) {
-  const filename = REF_IMAGE_FILES[style] || REF_IMAGE_FILES[1];
+async function getReferenceImageInput() {
   return {
-    buffer: await getRefImage(style),
+    buffer: await getRefImage(),
     mime: "image/png",
-    filename,
+    filename: REF_IMAGE_FILE,
   };
 }
 
@@ -230,10 +225,9 @@ async function analyzeTheme(
 async function createNanoProTask(
   prompt: string,
   aspectRatio: "1:1" | "3:2",
-  style: number = 1,
   davinciApiKey?: string,
 ) {
-  const refImage = await getReferenceImageInput(style);
+  const refImage = await getReferenceImageInput();
 
   const fd = new FormData();
   const refArrayBuf = refImage.buffer.buffer.slice(
@@ -337,6 +331,7 @@ async function downloadAndSave(url: string, prefix: string, davinciApiKey?: stri
 }
 
 type ImagePair = { original: string; cutout?: string };
+type TilePair = { original: string; cutout?: string };
 
 async function removeBackground(localPath: string, davinciApiKey?: string): Promise<string | null> {
   try {
@@ -371,32 +366,92 @@ async function removeBackground(localPath: string, davinciApiKey?: string): Prom
   }
 }
 
+async function trimToContent(imgPath: string, padding = 8): Promise<string> {
+  const absPath = path.join(GENERATED_DIR, path.basename(imgPath));
+  const imgBuf = await readFile(absPath);
+  try {
+    const trimmed = await sharp(imgBuf)
+      .trim({ threshold: 10 })
+      .toBuffer({ resolveWithObject: true });
+    const tw = trimmed.info.width;
+    const th = trimmed.info.height;
+    const padded = await sharp({
+      create: { width: tw + padding * 2, height: th + padding * 2, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+    }).composite([{ input: trimmed.data, left: padding, top: padding }]).png().toBuffer();
+    const filename = `trimmed-${Date.now()}-${Math.random().toString(36).slice(2, 5)}.png`;
+    await writeFile(path.join(GENERATED_DIR, filename), padded);
+    return `/api/generated/${filename}`;
+  } catch {
+    return imgPath;
+  }
+}
+
+async function splitSheetIntoTiles(localPath: string, cols: number, rows: number): Promise<string[]> {
+  const absPath = path.join(GENERATED_DIR, path.basename(localPath));
+  const imgBuf = await readFile(absPath);
+  const meta = await sharp(imgBuf).metadata();
+  const w = meta.width!;
+  const h = meta.height!;
+  const tileW = Math.floor(w / cols);
+  const tileH = Math.floor(h / rows);
+
+  await mkdir(GENERATED_DIR, { recursive: true });
+  const paths: string[] = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const region = {
+        left: c * tileW,
+        top: r * tileH,
+        width: c === cols - 1 ? w - c * tileW : tileW,
+        height: r === rows - 1 ? h - r * tileH : tileH,
+      };
+      const tileBuf = await sharp(imgBuf).extract(region).png().toBuffer();
+      const filename = `tile-${Date.now()}-${r}x${c}-${Math.random().toString(36).slice(2, 5)}.png`;
+      await writeFile(path.join(GENERATED_DIR, filename), tileBuf);
+      paths.push(`/api/generated/${filename}`);
+    }
+  }
+  return paths;
+}
+
 async function generateOneImage(
   prompt: string,
   iconCount: number,
-  style: number = 1,
   davinciApiKey?: string,
   onProgress?: ProgressCallback,
   progressMin = 0,
   progressMax = 100,
-): Promise<ImagePair> {
+): Promise<{ original: string; tiles: TilePair[] }> {
   onProgress?.(progressMin, "提交生图任务…");
-  const taskId = await createNanoProTask(prompt, getSheetAspectRatio(iconCount), style, davinciApiKey);
+  const taskId = await createNanoProTask(prompt, getSheetAspectRatio(iconCount), davinciApiKey);
   const taskSubmitP = progressMin + Math.round((progressMax - progressMin) * 0.05);
   onProgress?.(taskSubmitP, "Nano-Pro 生图中…");
 
-  const pollMax = progressMin + Math.round((progressMax - progressMin) * 0.7);
+  const pollMax = progressMin + Math.round((progressMax - progressMin) * 0.55);
   const urls = await pollTask(taskId, davinciApiKey, onProgress, taskSubmitP, pollMax, 300000);
   if (!urls.length) throw new Error("Nano-Pro 未返回图片");
 
   onProgress?.(pollMax, "下载保存原图…");
   const original = await downloadAndSave(urls[0], taskId, davinciApiKey);
 
-  onProgress?.(pollMax + Math.round((progressMax - pollMax) * 0.3), "智能抠图中…");
-  const cutout = await removeBackground(original, davinciApiKey);
+  onProgress?.(pollMax + 2, "切分图标中…");
+  const cols = iconCount > 9 ? 5 : 3;
+  const rows = iconCount > 9 ? Math.ceil(iconCount / 5) : 3;
+  const tilePaths = await splitSheetIntoTiles(original, cols, rows);
+
+  const cutStartP = pollMax + 4;
+  const cutEndP = progressMax;
+  const tiles: TilePair[] = [];
+  for (let i = 0; i < tilePaths.length; i++) {
+    const pct = cutStartP + Math.round(((cutEndP - cutStartP) * (i + 1)) / tilePaths.length);
+    onProgress?.(pct, `智能抠图 ${i + 1}/${tilePaths.length}…`);
+    const rawCutout = await removeBackground(tilePaths[i], davinciApiKey);
+    const cutout = rawCutout ? await trimToContent(rawCutout) : undefined;
+    tiles.push({ original: tilePaths[i], cutout: cutout ?? undefined });
+  }
 
   onProgress?.(progressMax, "图片已保存");
-  return { original, cutout: cutout ?? undefined };
+  return { original, tiles };
 }
 
 // ── SSE API handler ──
@@ -412,13 +467,12 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const { theme, count = 1, apiKey, davinciApiKey, previousElements = [], styles = [1], elementsOverride = [], extraPrompt = "", rawPrompt = "" } = body as {
+  const { theme, count = 1, apiKey, davinciApiKey, previousElements = [], elementsOverride = [], extraPrompt = "", rawPrompt = "" } = body as {
     theme?: string;
     count?: number;
     apiKey?: string;
     davinciApiKey?: string;
     previousElements?: string[];
-    styles?: number[];
     elementsOverride?: string[];
     extraPrompt?: string;
     rawPrompt?: string;
@@ -433,8 +487,7 @@ export async function POST(req: NextRequest) {
   }
 
   const imageCount = Math.max(1, Math.min(4, Math.round(count)));
-  const activeStyles = styles.length > 0 ? styles.filter((s) => s === 1 || s === 2) : [1];
-  const totalImages = activeStyles.length * imageCount;
+  const totalImages = imageCount;
   const requestedElements = Array.isArray(elementsOverride)
     ? elementsOverride.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
     : [];
@@ -455,7 +508,7 @@ export async function POST(req: NextRequest) {
       };
 
       try {
-        console.log(`[POST] 开始: theme="${normalizedTheme}", count=${imageCount}, styles=${JSON.stringify(activeStyles)}, totalImages=${totalImages}, totalElements=${totalElements}, prevElements=${previousElements.length}`);
+        console.log(`[POST] 开始: theme="${normalizedTheme}", count=${imageCount}, totalImages=${totalImages}, totalElements=${totalElements}, prevElements=${previousElements.length}`);
 
         let elements: string[];
 
@@ -480,9 +533,7 @@ export async function POST(req: NextRequest) {
 
         const elementBatches: string[][] = [];
         if (singleSheetMode) {
-          for (let i = 0; i < activeStyles.length; i += 1) {
-            elementBatches.push(elements);
-          }
+          elementBatches.push(elements);
         } else {
           for (let i = 0; i < totalImages; i++) {
             const start = i * ELEMENTS_PER_IMAGE;
@@ -495,8 +546,7 @@ export async function POST(req: NextRequest) {
         }
 
         const useRawPrompt = rawPrompt.trim().length > 0;
-        const primaryStyle = activeStyles[0] ?? 1;
-        const firstPrompt = useRawPrompt ? rawPrompt.trim() : buildThemeIconPrompt(normalizedTheme, elementBatches[0], extraPrompt, primaryStyle);
+        const firstPrompt = useRawPrompt ? rawPrompt.trim() : buildThemeIconPrompt(normalizedTheme, elementBatches[0], extraPrompt);
 
         send("progress", {
           percent: 30,
@@ -505,37 +555,32 @@ export async function POST(req: NextRequest) {
             : `已拆分 ${elementBatches.length} 组关键词`,
         });
         send("progress", { percent: 35, label: "准备参考图…" });
-
-        for (const style of activeStyles) {
-          await getRefImage(style);
-        }
+        await getRefImage();
         send("progress", { percent: 42, label: "参考图就绪" });
 
         // ── Step 3: Generate images (partial success allowed) ──
         const imgProgressArr = new Array(totalImages).fill(45);
-        const imagePromises: Promise<ImagePair>[] = [];
+        const imagePromises: Promise<{ original: string; tiles: TilePair[] }>[] = [];
         let slotIdx = 0;
 
-        for (const style of activeStyles) {
-          for (let i = 0; i < imageCount; i++) {
-            const idx = slotIdx;
-            const batch = elementBatches[slotIdx];
-            const imgPrompt = useRawPrompt ? rawPrompt.trim() : buildThemeIconPrompt(normalizedTheme, batch, extraPrompt, style);
-            slotIdx++;
+        for (let i = 0; i < imageCount; i++) {
+          const idx = slotIdx;
+          const batch = elementBatches[slotIdx];
+          const imgPrompt = useRawPrompt ? rawPrompt.trim() : buildThemeIconPrompt(normalizedTheme, batch, extraPrompt);
+          slotIdx++;
 
-            const slotMin = 45;
-            const slotMax = 92;
-            const onSlotProgress: ProgressCallback = (p, label) => {
-              const mapped = Math.round(slotMin + ((p - slotMin) / (slotMax - slotMin)) * (slotMax - slotMin));
-              imgProgressArr[idx] = Math.max(imgProgressArr[idx], Math.min(mapped, slotMax));
-              const minP = Math.min(...imgProgressArr);
-              send("progress", { percent: minP, label });
-            };
+          const slotMin = 45;
+          const slotMax = 92;
+          const onSlotProgress: ProgressCallback = (p, label) => {
+            const mapped = Math.round(slotMin + ((p - slotMin) / (slotMax - slotMin)) * (slotMax - slotMin));
+            imgProgressArr[idx] = Math.max(imgProgressArr[idx], Math.min(mapped, slotMax));
+            const minP = Math.min(...imgProgressArr);
+            send("progress", { percent: minP, label });
+          };
 
-            imagePromises.push(
-              generateOneImage(imgPrompt, batch.length, style, davinciApiKey, onSlotProgress, slotMin, slotMax),
-            );
-          }
+          imagePromises.push(
+            generateOneImage(imgPrompt, batch.length, davinciApiKey, onSlotProgress, slotMin, slotMax),
+          );
         }
 
         send("progress", {
@@ -546,35 +591,39 @@ export async function POST(req: NextRequest) {
         });
 
         const settled = await Promise.allSettled(imagePromises);
-        const pairs: ImagePair[] = [];
+        const results: { original: string; tiles: TilePair[] }[] = [];
         const failedReasons: string[] = [];
 
         for (const r of settled) {
           if (r.status === "fulfilled") {
-            pairs.push(r.value);
+            results.push(r.value);
           } else {
             failedReasons.push(r.reason instanceof Error ? r.reason.message : "生图失败");
           }
         }
 
-        if (pairs.length === 0) {
+        if (results.length === 0) {
           throw new Error(failedReasons[0] || "所有图片生成失败");
         }
 
-        const imageUrls = pairs.map((p) => p.original);
-        const cutoutUrls = pairs.map((p) => p.cutout).filter((u): u is string => !!u);
+        const imageUrls = results.map((r) => r.original);
+        const cutoutUrls = results.map((r) => r.original);
+        const tileData = results.map((r) => r.tiles.map((t) => ({
+          original: t.original,
+          cutout: t.cutout,
+        })));
 
         let warning: string | undefined;
         if (failedReasons.length > 0) {
           const uniqueReason = Array.from(new Set(failedReasons))[0];
-          warning = `${failedReasons.length} 张图片生成失败（${uniqueReason}），成功 ${pairs.length} 张`;
-          console.log(`[POST] 部分成功: ${pairs.length}/${totalImages}, 失败原因: ${uniqueReason}`);
+          warning = `${failedReasons.length} 张图片生成失败（${uniqueReason}），成功 ${results.length} 张`;
+          console.log(`[POST] 部分成功: ${results.length}/${totalImages}, 失败原因: ${uniqueReason}`);
         } else if (requestedElements.length === 0) {
           keywordCache.delete(normalizedTheme);
-          console.log(`[POST] 全部成功: ${pairs.length} 张，清除关键词缓存`);
+          console.log(`[POST] 全部成功: ${results.length} 张，清除关键词缓存`);
         }
 
-        send("progress", { percent: 95, label: warning ? `${pairs.length} 张已保存` : "所有图片已保存" });
+        send("progress", { percent: 95, label: warning ? `${results.length} 张已保存` : "所有图片已保存" });
 
         send("result", {
           theme: normalizedTheme,
@@ -582,6 +631,7 @@ export async function POST(req: NextRequest) {
           prompt: firstPrompt,
           imageUrls,
           cutoutUrls,
+          tileData,
           imageUrl: imageUrls[0],
           downloadUrl: imageUrls[0],
           ...(warning ? { warning } : {}),

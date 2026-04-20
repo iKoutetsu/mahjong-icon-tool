@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Vita Mahjong</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <!-- Minimal floating status overlay (no toolbar to avoid double header) -->
+    <div id="status-bar">
+        <span id="status-dot" class="dot"></span>
+        <button id="btn-refresh" class="tool-btn" title="刷新面板">&#x21bb;</button>
+        <button id="btn-settings" class="tool-btn" title="服务器设置">&#x2699;</button>
+    </div>
+
+    <!-- Settings dialog -->
+    <div id="settings-overlay" class="settings-overlay hidden">
+        <div class="settings-dialog">
+            <h3>服务器地址设置</h3>
+            <p class="settings-hint">设置网页工具的访问地址。本地开发用 localhost，团队共享可填部署地址。</p>
+            <input id="input-origin" type="text" placeholder="http://localhost:3000" spellcheck="false">
+            <div class="settings-presets">
+                <button class="preset-btn" data-url="http://localhost:3000">本地默认</button>
+            </div>
+            <div class="settings-actions">
+                <button id="btn-settings-cancel" class="settings-btn cancel">取消</button>
+                <button id="btn-settings-save" class="settings-btn save">保存并刷新</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="loading">
+        <div class="loader"></div>
+        <p id="loading-text">正在连接 …</p>
+        <p class="hint">请确保网页工具服务正在运行</p>
+    </div>
+
+    <iframe id="webapp" style="display:none;" src="about:blank"></iframe>
+
+    <script src="CSInterface.js"></script>
+    <script src="main.js"></script>
+</body>
+</html>
