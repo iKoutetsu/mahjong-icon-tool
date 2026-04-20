@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>麻将块导出</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="panel">
+        <h1>麻将块导出工具</h1>
+        <p class="desc">从当前 PSD 自动分析图层并批量导出麻将 PNG</p>
+
+        <div class="section">
+            <button id="btn-analyze" class="btn btn-secondary">
+                <span class="icon">&#x1F50D;</span> 分析当前 PSD
+            </button>
+            <div id="analyze-result" class="result"></div>
+        </div>
+
+        <div class="section">
+            <label class="label">输出目录</label>
+            <div class="row">
+                <input id="output-dir" type="text" readonly placeholder="点击浏览选择输出文件夹…">
+                <button id="btn-browse" class="btn btn-small">浏览</button>
+            </div>
+        </div>
+
+        <div class="section actions">
+            <button id="btn-export-regular" class="btn btn-primary" disabled>
+                导出普通麻将 (01-36)
+            </button>
+            <button id="btn-export-golden" class="btn btn-primary" disabled>
+                导出金麻将 (01-03)
+            </button>
+            <button id="btn-export-all" class="btn btn-accent" disabled>
+                一键全部导出
+            </button>
+        </div>
+
+        <div id="progress" class="progress" style="display:none">
+            <div id="progress-text" class="progress-text">准备中…</div>
+            <div class="progress-bar">
+                <div id="progress-fill" class="progress-fill"></div>
+            </div>
+        </div>
+
+        <div id="log" class="log"></div>
+    </div>
+
+    <script src="CSInterface.js"></script>
+    <script src="main.js"></script>
+</body>
+</html>
