@@ -14,7 +14,7 @@ const DOT_GAP = 20;
 const DOT_R = 6;
 
 export default function Home() {
-  const [dark, setDark] = useState(false);
+  const [dark, setDark] = useState(true);
   const [davinciLoggedIn, setDavinciLoggedIn] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
 
@@ -28,7 +28,7 @@ export default function Home() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     const dm = localStorage.getItem("dark-mode");
-    if (dm === "true") setDark(true);
+    if (dm === "false") setDark(false);
   }, []);
 
   useEffect(() => {

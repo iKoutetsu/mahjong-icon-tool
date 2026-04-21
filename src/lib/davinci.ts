@@ -18,7 +18,11 @@ export const GENERATED_DIR = path.join(process.cwd(), "generated");
 
 function getDavinciApiKey(apiKey?: string) {
   const key = apiKey?.trim() || process.env.DAVINCI_API_KEY?.trim();
-  return key && !key.includes("...") ? key : null;
+  if (!key || key.includes("...")) return null;
+  if (!/^[\x20-\x7e]+$/.test(key)) {
+    throw new Error("API Key 格式不正确，请检查是否误输入了中文或特殊字符。");
+  }
+  return key;
 }
 
 function getDavinciCookieFallback() {

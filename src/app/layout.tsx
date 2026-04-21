@@ -25,8 +25,20 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="zh-CN" className={`${display.variable} ${body.variable}`}>
-      <body className="min-h-screen">{children}</body>
+    <html lang="zh-CN" className={`${display.variable} ${body.variable}`} suppressHydrationWarning>
+      <head>
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `(function(){try{var d=localStorage.getItem("dark-mode");if(d!=="false")document.documentElement.classList.add("dark");var k=localStorage.getItem("design-ref-studio-davinci-apikey");var kd=localStorage.getItem("design-ref-studio-davinci-apikey-date");var t=new Date();var today=t.getFullYear()+"-"+String(t.getMonth()+1).padStart(2,"0")+"-"+String(t.getDate()).padStart(2,"0");var needLogin=!k||!k.trim()||(kd!==today);if(needLogin){document.documentElement.dataset.needLogin="1"}}catch(e){}})()`,
+          }}
+        />
+        <style
+          dangerouslySetInnerHTML={{
+            __html: `html[data-need-login] body::before{content:"";position:fixed;inset:0;z-index:99997;background:rgba(0,0,0,0.6);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);transition:opacity 0.15s}html[data-need-login="done"] body::before{opacity:0;pointer-events:none}`,
+          }}
+        />
+      </head>
+      <body className="min-h-screen" suppressHydrationWarning>{children}</body>
     </html>
   );
 }
