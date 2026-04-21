@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 
 const STORAGE_KEY = "design-ref-studio-davinci-apikey";
@@ -15,6 +15,7 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState("");
   const [expired, setExpired] = useState(false);
+  const hasStoredKey = useRef(false);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -26,28 +27,47 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
       localStorage.removeItem(STORAGE_KEY);
       localStorage.removeItem(KEY_DATE_STORAGE);
       onStatusChange?.(false);
+      hasStoredKey.current = false;
       setExpired(true);
       setOpen(true);
+      document.documentElement.dataset.needLogin = "done";
+      setTimeout(() => delete document.documentElement.dataset.needLogin, 200);
       return;
     }
 
     const hasKey = !!saved?.trim();
-    if (hasKey) setValue(saved!);
+    hasStoredKey.current = hasKey;
+    if (hasKey) {
+      setValue(saved!);
+      document.documentElement.dataset.needLogin = "done";
+      setTimeout(() => delete document.documentElement.dataset.needLogin, 200);
+    } else {
+      setOpen(true);
+      document.documentElement.dataset.needLogin = "done";
+      setTimeout(() => delete document.documentElement.dataset.needLogin, 200);
+    }
     onStatusChange?.(hasKey);
   }, [onStatusChange]);
 
   const save = () => {
     if (typeof window === "undefined") return;
     const trimmed = value.trim();
+    if (trimmed && !/^[\x20-\x7e]+$/.test(trimmed)) {
+      alert("API Key 格式不正确，请检查是否误输入了中文或特殊字符。");
+      return;
+    }
     if (trimmed) {
       localStorage.setItem(STORAGE_KEY, trimmed);
       localStorage.setItem(KEY_DATE_STORAGE, getTodayStr());
       onStatusChange?.(true);
+      hasStoredKey.current = true;
       setExpired(false);
+      delete document.documentElement.dataset.needLogin;
     } else {
       localStorage.removeItem(STORAGE_KEY);
       localStorage.removeItem(KEY_DATE_STORAGE);
       onStatusChange?.(false);
+      hasStoredKey.current = false;
     }
     setOpen(false);
   };
@@ -75,6 +95,8 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
     );
   }
 
+  const isDark = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
+
   return (
     <div className="relative">
       <button
@@ -88,53 +110,89 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
         <>
           <div
             className="fixed inset-0 z-[9998]"
-            onClick={() => setOpen(false)}
+            style={{ background: "rgba(0,0,0,0.6)", backdropFilter: "blur(8px)", WebkitBackdropFilter: "blur(8px)" }}
+            onClick={() => {
+              if (hasStoredKey.current) setOpen(false);
+            }}
             aria-hidden
           />
-          <div className="fixed left-1/2 top-1/2 z-[9999] w-80 -translate-x-1/2 -translate-y-1/2 rounded-xl border border-slate-200 bg-white p-4 shadow-xl dark:border-slate-700 dark:bg-slate-800">
+          <div
+            className="fixed left-1/2 top-1/2 z-[9999] w-80 -translate-x-1/2 -translate-y-1/2 rounded-2xl p-5 shadow-2xl"
+            style={{
+              background: isDark ? "#1e293b" : "#ffffff",
+              borderColor: isDark ? "rgba(51,65,85,0.7)" : "rgba(226,232,240,0.5)",
+              borderWidth: 1,
+              borderStyle: "solid",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                if (!window.confirm("确定登出？登出后需要重新输入 API Key 才能使用。")) return;
+                setValue("");
+                if (typeof window !== "undefined") {
+                  localStorage.removeItem(STORAGE_KEY);
+                  localStorage.removeItem(KEY_DATE_STORAGE);
+                }
+                hasStoredKey.current = false;
+                onStatusChange?.(false);
+              }}
+              className="absolute right-3 top-3 text-xs transition"
+              style={{ color: isDark ? "#64748b" : "#94a3b8" }}
+              onMouseEnter={(e) => { (e.target as HTMLElement).style.color = "#ef4444"; }}
+              onMouseLeave={(e) => { (e.target as HTMLElement).style.color = isDark ? "#64748b" : "#94a3b8"; }}
+            >
+              登出
+            </button>
+            {/* Logo + Title */}
+            <div className="mb-4 flex flex-col items-center gap-2">
+              <img src="/logo.png" alt="Vita Mahjong" className="h-12 w-12 rounded-xl object-contain" />
+              <span className="text-base font-semibold tracking-wide" style={{ color: isDark ? "#f1f5f9" : "#1e293b" }}>
+                Vita Mahjong
+              </span>
+            </div>
+
             {expired && (
-              <div className="mb-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:border-amber-600 dark:bg-amber-900/30 dark:text-amber-300">
+              <div
+                className="mb-3 rounded-lg px-3 py-2 text-xs"
+                style={{
+                  background: isDark ? "rgba(120,53,15,0.3)" : "#fffbeb",
+                  border: `1px solid ${isDark ? "#92400e" : "#fde68a"}`,
+                  color: isDark ? "#fcd34d" : "#b45309",
+                }}
+              >
                 DaVinci API Key 已过期（每日刷新），请重新输入今天的 Key。
               </div>
             )}
-            <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-200">
-              使用自己的 Davinci API Key
+            <label
+              className="mb-2 block text-center text-xs font-medium"
+              style={{ color: isDark ? "#e2e8f0" : "#334155" }}
+            >
+              使用自己的 Davinci API Key 登录使用
             </label>
             <input
-              type="password"
+              type="text"
               value={value}
               onChange={(e) => setValue(e.target.value)}
               placeholder="输入 Davinci API Key"
-              className="mb-2 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+              className="mb-4 w-full rounded-lg px-3 py-2 text-sm outline-none"
+              style={{
+                background: isDark ? "#0f172a" : "#ffffff",
+                color: isDark ? "#f1f5f9" : "#0f172a",
+                border: `1px solid ${isDark ? "#475569" : "#cbd5e1"}`,
+              }}
+              onKeyDown={(e) => { if (e.key === "Enter" && value.trim()) save(); }}
+              autoComplete="off"
+              autoFocus
             />
-            <p className="mb-3 text-xs text-slate-500 dark:text-slate-400">
-              需要先登录 Davinci API Key 才能成功生图；填写后仅保存在当前浏览器，用于生图与抠图请求。
-            </p>
-            <div className="flex items-center justify-between">
-              <button
-                type="button"
-                onClick={() => {
-                  if (!window.confirm("确定登出？登出后需要重新输入 API Key 才能使用。")) return;
-                  setValue("");
-                  if (typeof window !== "undefined") {
-                    localStorage.removeItem(STORAGE_KEY);
-                    localStorage.removeItem(KEY_DATE_STORAGE);
-                  }
-                  onStatusChange?.(false);
-                  setOpen(false);
-                }}
-                className="text-sm text-red-500 transition hover:text-red-600"
-              >
-                登出
-              </button>
-              <button
-                type="button"
-                onClick={save}
-                className="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white transition hover:bg-blue-700"
-              >
-                保存
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={save}
+              disabled={!value.trim()}
+              className="w-full rounded-lg bg-blue-600 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-40"
+            >
+              登录
+            </button>
           </div>
         </>,
         document.body
