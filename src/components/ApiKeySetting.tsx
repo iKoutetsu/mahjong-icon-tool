@@ -154,14 +154,16 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
 
             {expired && (
               <div
-                className="mb-3 rounded-lg px-3 py-2 text-xs"
+                className="mb-3 rounded-lg px-3 py-2 text-center text-xs"
                 style={{
                   background: isDark ? "rgba(120,53,15,0.3)" : "#fffbeb",
                   border: `1px solid ${isDark ? "#92400e" : "#fde68a"}`,
                   color: isDark ? "#fcd34d" : "#b45309",
                 }}
               >
-                DaVinci API Key 已过期（每日刷新），请重新输入今天的 Key。
+                DaVinci API Key 已过期（每日刷新），
+                <br />
+                请重新输入今天的 Key。
               </div>
             )}
             <label

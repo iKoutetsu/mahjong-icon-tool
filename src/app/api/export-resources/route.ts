@@ -10,7 +10,6 @@ ensurePsdInit();
 export const maxDuration = 120;
 export const dynamic = "force-dynamic";
 
-const TILE_BASE_PLACED_ID = "4f439b66-bcd5-3f49-9887-cdf4516125f5";
 
 function findGroup(
   layers: Layer[] | undefined,
@@ -138,43 +137,69 @@ export async function POST(req: NextRequest) {
     let normalBase: Buffer | null = null;
     let goldBase: Buffer | null = null;
 
-    const baseLf = lfMap.get(TILE_BASE_PLACED_ID);
-    if (baseLf?.data) {
-      try {
-        const baseInner = readPsd(Buffer.from(baseLf.data), {
-          useImageData: true,
-        });
-        const paiMian = baseInner.children?.find((c) => c.name === "牌面");
-        const goldFace = baseInner.children?.find((c) => c.name === "金麻将");
-        if (paiMian?.imageData) {
-          normalBase = await pixelsToSharp(paiMian.imageData)
+    const tileGroup = findGroup(board.children, "麻将牌");
+    if (tileGroup?.children) {
+      for (const child of tileGroup.children) {
+        if (normalBase && goldBase) break;
+        const pid = child.placedLayer?.id;
+        if (pid) {
+          const lf = lfMap.get(pid);
+          if (lf?.data) {
+            try {
+              const inner = readPsd(Buffer.from(lf.data), { useImageData: true });
+              if (!normalBase) {
+                const paiMian = inner.children?.find((c) => c.name === "牌面");
+                if (paiMian?.imageData) {
+                  normalBase = await pixelsToSharp(paiMian.imageData)
+                    .resize(271, 333)
+                    .png()
+                    .toBuffer();
+                }
+              }
+              if (!goldBase) {
+                const goldFace = inner.children?.find((c) => c.name === "金麻将");
+                if (goldFace?.imageData) {
+                  goldBase = await pixelsToSharp(goldFace.imageData)
+                    .resize(271, 333)
+                    .png()
+                    .toBuffer();
+                }
+              }
+            } catch (e) {
+              console.warn("[export-resources] tile base parse error:", e);
+            }
+          }
+        }
+        if (!normalBase && child.imageData) {
+          const isGold = child.name?.includes("金");
+          const buf = await pixelsToSharp(child.imageData)
             .resize(271, 333)
             .png()
             .toBuffer();
+          if (isGold && !goldBase) goldBase = buf;
+          else if (!isGold) normalBase = buf;
         }
-        if (goldFace?.imageData) {
-          goldBase = await pixelsToSharp(goldFace.imageData)
-            .resize(271, 333)
-            .png()
-            .toBuffer();
-        }
-      } catch (e) {
-        console.warn("[export-resources] tile base parse error:", e);
       }
     }
 
     const cutFolder = root.folder("节日麻将切图")!;
     const fullFolder = root.folder("完整麻将块")!;
 
+    const layerToOuterPng = async (layer: Layer): Promise<Buffer | null> => {
+      if (layer.imageData) {
+        return pixelsToSharp(layer.imageData).png().toBuffer();
+      }
+      const pid = layer.placedLayer?.id;
+      if (pid) {
+        const lf = lfMap.get(pid);
+        return extractIconFromPSB(lf?.data as Uint8Array | undefined, false);
+      }
+      return null;
+    };
+
     if (paiHua?.children) {
       for (const layer of paiHua.children) {
-        const pid = layer.placedLayer?.id;
-        if (!pid) continue;
-        const lf = lfMap.get(pid);
-        const iconPng = await extractIconFromPSB(
-          lf?.data as Uint8Array | undefined,
-          false,
-        );
+        const iconPng = await layerToOuterPng(layer);
         if (!iconPng) continue;
 
         const name = layer.name!;
@@ -191,11 +216,20 @@ export async function POST(req: NextRequest) {
       for (const layer of goldGroup.children) {
         const pid = layer.placedLayer?.id;
         if (!pid) continue;
+        let iconPng: Buffer | null = null;
         const lf = lfMap.get(pid);
-        const iconPng = await extractIconFromPSB(
-          lf?.data as Uint8Array | undefined,
-          true,
-        );
+        if (lf?.data) {
+          try {
+            const inner = readPsd(Buffer.from(lf.data as Uint8Array), {
+              useImageData: true,
+              skipCompositeImageData: false,
+            });
+            if (inner.imageData) {
+              iconPng = await pixelsToSharp(inner.imageData).png().toBuffer();
+            }
+          } catch { /* skip */ }
+        }
+        if (!iconPng) iconPng = await layerToOuterPng(layer);
         if (!iconPng) continue;
 
         const name = `金麻将${layer.name!}`;
