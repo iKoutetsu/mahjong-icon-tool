@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
 import { readPsd, writePsdBuffer } from "ag-psd";
-import type { Psd } from "ag-psd";
+import type { Layer, Psd } from "ag-psd";
 import { ensurePsdInit } from "@/lib/psd-init";
 
 ensurePsdInit();
@@ -46,6 +46,35 @@ async function imageToRGBA(
   return { data: new Uint8Array(data), width: info.width, height: info.height };
 }
 
+async function imageToRGBAPadded(
+  buf: Buffer,
+  canvasW: number,
+  canvasH: number,
+  fillRatio = 0.85,
+): Promise<{ data: Uint8Array; width: number; height: number }> {
+  const innerW = Math.max(1, Math.round(canvasW * fillRatio));
+  const innerH = Math.max(1, Math.round(canvasH * fillRatio));
+  const iconResized = await sharp(buf)
+    .resize(innerW, innerH, {
+      fit: "contain",
+      background: { r: 0, g: 0, b: 0, alpha: 0 },
+    })
+    .ensureAlpha()
+    .toBuffer();
+  const { data, info } = await sharp({
+    create: {
+      width: canvasW,
+      height: canvasH,
+      channels: 4,
+      background: { r: 0, g: 0, b: 0, alpha: 0 },
+    },
+  })
+    .composite([{ input: iconResized, gravity: "centre" }])
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  return { data: new Uint8Array(data), width: info.width, height: info.height };
+}
+
 function createIconPSB(
   rgba: { data: Uint8Array; width: number; height: number },
 ): Uint8Array {
@@ -78,8 +107,8 @@ export async function POST(req: NextRequest) {
 
     const templateBuf = await readFile(TEMPLATE_PATH);
     const psd = readPsd(templateBuf, {
-      skipLayerImageData: true,
-      skipCompositeImageData: true,
+      skipLayerImageData: false,
+      skipCompositeImageData: false,
       useImageData: true,
     });
 
@@ -104,6 +133,19 @@ export async function POST(req: NextRequest) {
       lfMap.set(lf.id, lf);
     }
 
+    const transformBounds = (tf: number[]) => {
+      const xs = [tf[0], tf[2], tf[4], tf[6]];
+      const ys = [tf[1], tf[3], tf[5], tf[7]];
+      return {
+        left: Math.round(Math.min(...xs)),
+        top: Math.round(Math.min(...ys)),
+        right: Math.round(Math.max(...xs)),
+        bottom: Math.round(Math.max(...ys)),
+      };
+    };
+
+    const updatedIcons = new Map<string, Buffer>();
+
     if (paiHuaGroup?.children) {
       for (const layer of paiHuaGroup.children) {
         const pid = layer.placedLayer?.id;
@@ -113,9 +155,24 @@ export async function POST(req: NextRequest) {
           const imgBuf = await fetchImageBuffer(url);
           const soW = layer.placedLayer!.width || 246;
           const soH = layer.placedLayer!.height || 301;
-          const rgba = await imageToRGBA(imgBuf, soW, soH);
+          const rgbaPadded = await imageToRGBAPadded(imgBuf, soW, soH);
           const lf = lfMap.get(pid);
-          if (lf) lf.data = createIconPSB(rgba);
+          if (lf) lf.data = createIconPSB(rgbaPadded);
+          updatedIcons.set(pid, imgBuf);
+
+          const tf = layer.placedLayer!.transform;
+          if (tf && tf.length >= 8) {
+            const b = transformBounds(tf);
+            const tw = b.right - b.left;
+            const th = b.bottom - b.top;
+            if (tw > 0 && th > 0) {
+              layer.left = b.left;
+              layer.top = b.top;
+              layer.right = b.right;
+              layer.bottom = b.bottom;
+              layer.imageData = await imageToRGBAPadded(imgBuf, tw, th);
+            }
+          }
         } catch (err) {
           console.warn(`[export-psd] skip 牌花 ${layer.name}:`, err);
         }
@@ -145,15 +202,59 @@ export async function POST(req: NextRequest) {
           if (iconLayer) {
             const iW = (iconLayer.right || 0) - (iconLayer.left || 0);
             const iH = (iconLayer.bottom || 0) - (iconLayer.top || 0);
-            const rgba = await imageToRGBA(imgBuf, iW || 233, iH || 249);
+            const rgba = await imageToRGBAPadded(imgBuf, iW || 233, iH || 249);
             iconLayer.imageData = rgba;
           }
 
           lf.data = new Uint8Array(writePsdBuffer(goldInner));
+          updatedIcons.set(pid, imgBuf);
+
+          const tf = layer.placedLayer!.transform;
+          if (tf && tf.length >= 8) {
+            const b = transformBounds(tf);
+            const tw = b.right - b.left;
+            const th = b.bottom - b.top;
+            if (tw > 0 && th > 0) {
+              layer.left = b.left;
+              layer.top = b.top;
+              layer.right = b.right;
+              layer.bottom = b.bottom;
+              layer.imageData = await imageToRGBAPadded(imgBuf, tw, th);
+            }
+          }
         } catch (err) {
           console.warn(`[export-psd] skip 金麻将 ${layer.name}:`, err);
         }
       }
+    }
+
+    /* ── Sync 效果图 artboard imageData ── */
+    const effectBoard = psd.children?.find((c) => c.name === "效果图");
+    if (effectBoard?.children && updatedIcons.size > 0) {
+      const walkAndSync = async (layers: Layer[]) => {
+        for (const layer of layers) {
+          if (layer.placedLayer?.id && updatedIcons.has(layer.placedLayer.id)) {
+            const imgBuf = updatedIcons.get(layer.placedLayer.id)!;
+            const tf = layer.placedLayer.transform;
+            if (tf && tf.length >= 8) {
+              const b = transformBounds(tf);
+              const tw = b.right - b.left;
+              const th = b.bottom - b.top;
+              if (tw > 0 && th > 0) {
+                try {
+                  layer.left = b.left;
+                  layer.top = b.top;
+                  layer.right = b.right;
+                  layer.bottom = b.bottom;
+                  layer.imageData = await imageToRGBAPadded(imgBuf, tw, th);
+                } catch { /* skip */ }
+              }
+            }
+          }
+          if (layer.children) await walkAndSync(layer.children);
+        }
+      };
+      await walkAndSync(effectBoard.children);
     }
 
     const tileGroup = board.children.find((c) => c.name === "麻将牌");

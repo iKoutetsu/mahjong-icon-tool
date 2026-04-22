@@ -1,0 +1,939 @@
+"use client";
+
+import {
+  Fragment,
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
+
+interface SlotInfo {
+  name: string;
+  type: "normal" | "gold";
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface TileInfo {
+  name: string;
+  type: "normal" | "gold";
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface EffectSlotInfo {
+  slotName: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface EffectGroupLayer {
+  groupName: string;
+  staticUrl: string;
+  slots: EffectSlotInfo[];
+}
+
+interface LayoutData {
+  mahjongBoard: {
+    width: number;
+    height: number;
+    slots: SlotInfo[];
+    tiles: TileInfo[];
+  };
+  effectBoard: {
+    width: number;
+    height: number;
+    bgUrl: string;
+    layers: EffectGroupLayer[];
+  } | null;
+  images: {
+    mahjongBg: string;
+  };
+}
+
+interface RefineItem {
+  original: string;
+  cutout: string;
+  origFile?: string;
+  cutFile?: string;
+}
+
+export interface PsdPreviewHandle {
+  placeItems: (indices: number[]) => void;
+}
+
+interface PsdPreviewProps {
+  refineItems: RefineItem[];
+  refineItemTypes: ("normal" | "gold")[];
+  onSlotAssignmentChange?: (assignments: Map<string, number>) => void;
+  onExportPsd?: () => void;
+  exportDisabled?: boolean;
+}
+
+type HistoryEntry = Map<string, number>;
+
+const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
+  (
+    {
+      refineItems,
+      refineItemTypes,
+      onSlotAssignmentChange,
+      onExportPsd,
+      exportDisabled,
+    },
+    ref,
+  ) => {
+    const [layout, setLayout] = useState<LayoutData | null>(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState("");
+
+    const [slotAssignments, setSlotAssignments] = useState<Map<string, number>>(
+      new Map(),
+    );
+
+    /* ── Selection ── */
+    const [selectedSlots, setSelectedSlots] = useState<Set<string>>(new Set());
+
+    /* ── Undo / Redo ── */
+    const historyRef = useRef<HistoryEntry[]>([new Map()]);
+    const historyIdxRef = useRef(0);
+
+    const pushHistory = useCallback(
+      (next: Map<string, number>) => {
+        const trimmed = historyRef.current.slice(
+          0,
+          historyIdxRef.current + 1,
+        );
+        trimmed.push(new Map(next));
+        historyRef.current = trimmed;
+        historyIdxRef.current = trimmed.length - 1;
+        setSlotAssignments(next);
+        onSlotAssignmentChange?.(next);
+      },
+      [onSlotAssignmentChange],
+    );
+
+    const undo = useCallback(() => {
+      if (historyIdxRef.current <= 0) return;
+      historyIdxRef.current -= 1;
+      const prev = new Map(historyRef.current[historyIdxRef.current]);
+      setSlotAssignments(prev);
+      onSlotAssignmentChange?.(prev);
+    }, [onSlotAssignmentChange]);
+
+    const redo = useCallback(() => {
+      if (historyIdxRef.current >= historyRef.current.length - 1) return;
+      historyIdxRef.current += 1;
+      const next = new Map(historyRef.current[historyIdxRef.current]);
+      setSlotAssignments(next);
+      onSlotAssignmentChange?.(next);
+    }, [onSlotAssignmentChange]);
+
+    /* ── Keyboard shortcuts ── */
+    useEffect(() => {
+      const handler = (e: KeyboardEvent) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "z") {
+          e.preventDefault();
+          if (e.shiftKey) redo();
+          else undo();
+        }
+      };
+      window.addEventListener("keydown", handler);
+      return () => window.removeEventListener("keydown", handler);
+    }, [undo, redo]);
+
+    /* ── Scale per slot (sx, sy for free / proportional) ── */
+    const [slotScales, setSlotScales] = useState<Map<string, { sx: number; sy: number }>>(
+      new Map(),
+    );
+    const [resizingSlots, setResizingSlots] = useState<Set<string>>(new Set());
+    const resizeStartRef = useRef<{
+      startX: number;
+      startY: number;
+      snapScales: Map<string, { sx: number; sy: number }>;
+    } | null>(null);
+
+    /* ── Context menu ── */
+    const [ctxMenu, setCtxMenu] = useState<{
+      x: number;
+      y: number;
+      slotName: string;
+    } | null>(null);
+    const ctxRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+      if (!ctxMenu) return;
+      const onClick = (e: MouseEvent) => {
+        if (ctxRef.current && !ctxRef.current.contains(e.target as Node))
+          setCtxMenu(null);
+      };
+      const onScroll = () => setCtxMenu(null);
+      document.addEventListener("mousedown", onClick);
+      window.addEventListener("scroll", onScroll, true);
+      return () => {
+        document.removeEventListener("mousedown", onClick);
+        window.removeEventListener("scroll", onScroll, true);
+      };
+    }, [ctxMenu]);
+
+    /* ── Full-size preview ── */
+    const [previewSlot, setPreviewSlot] = useState<string | null>(null);
+
+    const containerRef = useRef<HTMLDivElement>(null);
+    const [containerWidth, setContainerWidth] = useState(0);
+
+    /* ── Drag ── */
+    const dragSrcSlot = useRef<string | null>(null);
+    const [dragOverSlot, setDragOverSlot] = useState<string | null>(null);
+
+    /* ── Fetch layout ── */
+    useEffect(() => {
+      fetch("/api/template-layout")
+        .then((r) => {
+          if (!r.ok) throw new Error("Failed to load layout");
+          return r.json();
+        })
+        .then((data: LayoutData) => setLayout(data))
+        .catch((e) => setError(e.message))
+        .finally(() => setLoading(false));
+    }, []);
+
+    useEffect(() => {
+      if (!containerRef.current) return;
+      const ro = new ResizeObserver(([entry]) => {
+        setContainerWidth(entry.contentRect.width);
+      });
+      ro.observe(containerRef.current);
+      return () => ro.disconnect();
+    }, [layout]);
+
+    /* ── Auto-assign on initial load ── */
+    /* No auto-assign: items are placed only via explicit "放置" button */
+
+    /* ── Place items (imperative) ── */
+    useImperativeHandle(
+      ref,
+      () => ({
+        placeItems: (indices: number[]) => {
+          if (!layout) return;
+          const newMap = new Map(slotAssignments);
+          const assignedIndices = new Set(newMap.values());
+
+          const emptyNormal = layout.mahjongBoard.slots
+            .filter((s) => s.type === "normal" && !newMap.has(s.name))
+            .map((s) => s.name);
+          const emptyGold = layout.mahjongBoard.slots
+            .filter((s) => s.type === "gold" && !newMap.has(s.name))
+            .map((s) => s.name);
+
+          let nIdx = 0;
+          let gIdx = 0;
+          for (const idx of indices) {
+            if (assignedIndices.has(idx)) continue;
+            const isGold = refineItemTypes[idx] === "gold";
+            if (isGold && gIdx < emptyGold.length) {
+              newMap.set(emptyGold[gIdx++], idx);
+            } else if (!isGold && nIdx < emptyNormal.length) {
+              newMap.set(emptyNormal[nIdx++], idx);
+            }
+          }
+          pushHistory(newMap);
+        },
+      }),
+      [layout, slotAssignments, refineItemTypes, pushHistory],
+    );
+
+    /* ── Drag handlers ── */
+    const handleDragStart = useCallback(
+      (slotName: string) => {
+        if (!slotAssignments.has(slotName)) return;
+        dragSrcSlot.current = slotName;
+      },
+      [slotAssignments],
+    );
+
+    const handleDragOver = useCallback(
+      (e: React.DragEvent, slotName: string) => {
+        e.preventDefault();
+        setDragOverSlot(slotName);
+      },
+      [],
+    );
+
+    const handleDragLeave = useCallback(() => {
+      setDragOverSlot(null);
+    }, []);
+
+    const handleDrop = useCallback(
+      (targetSlot: string) => {
+        setDragOverSlot(null);
+        const srcSlot = dragSrcSlot.current;
+        dragSrcSlot.current = null;
+        if (!srcSlot || srcSlot === targetSlot) return;
+
+        const next = new Map(slotAssignments);
+        const srcIdx = slotAssignments.get(srcSlot);
+        const tgtIdx = slotAssignments.get(targetSlot);
+        if (srcIdx !== undefined && tgtIdx !== undefined) {
+          next.set(srcSlot, tgtIdx);
+          next.set(targetSlot, srcIdx);
+        } else if (srcIdx !== undefined) {
+          next.delete(srcSlot);
+          next.set(targetSlot, srcIdx);
+        }
+        pushHistory(next);
+      },
+      [slotAssignments, pushHistory],
+    );
+
+    /* ── Slot click handlers ── */
+    const lastClickTime = useRef<Map<string, number>>(new Map());
+
+    const handleSlotClick = useCallback(
+      (slotName: string) => {
+        if (resizingSlots.size > 0) return;
+        const now = Date.now();
+        const last = lastClickTime.current.get(slotName) || 0;
+        lastClickTime.current.set(slotName, now);
+
+        if (now - last < 350) {
+          // double click → preview
+          const idx = slotAssignments.get(slotName);
+          if (idx !== undefined && idx < refineItems.length) {
+            setPreviewSlot(slotName);
+          }
+          return;
+        }
+
+        // single click → toggle selection
+        setSelectedSlots((prev) => {
+          const next = new Set(prev);
+          if (next.has(slotName)) next.delete(slotName);
+          else next.add(slotName);
+          return next;
+        });
+      },
+      [slotAssignments, refineItems, resizingSlots],
+    );
+
+    const handleSlotContextMenu = useCallback(
+      (e: React.MouseEvent, slotName: string) => {
+        e.preventDefault();
+        const idx = slotAssignments.get(slotName);
+        if (idx === undefined) return;
+        setCtxMenu({ x: e.clientX, y: e.clientY, slotName });
+      },
+      [slotAssignments],
+    );
+
+    /* ── Delete selected slots ── */
+    const deleteSelected = useCallback(() => {
+      if (selectedSlots.size === 0) return;
+      const next = new Map(slotAssignments);
+      selectedSlots.forEach((s) => next.delete(s));
+      setSelectedSlots(new Set());
+      pushHistory(next);
+    }, [selectedSlots, slotAssignments, pushHistory]);
+
+    /* ── Resize handlers (Shift = proportional, free otherwise) ── */
+    const preResizeScalesRef = useRef<Map<string, { sx: number; sy: number }>>(new Map());
+
+    const handleResizeMouseDown = useCallback(
+      (e: React.MouseEvent, slotName: string) => {
+        if (resizingSlots.size === 0) return;
+        e.stopPropagation();
+        e.preventDefault();
+        const snapScales = new Map<string, { sx: number; sy: number }>();
+        resizingSlots.forEach((s) => {
+          snapScales.set(s, slotScales.get(s) ?? { sx: 1, sy: 1 });
+        });
+        resizeStartRef.current = {
+          startX: e.clientX,
+          startY: e.clientY,
+          snapScales,
+        };
+
+        const clamp = (v: number) => Math.max(0.2, Math.min(2.5, v));
+        const onMove = (me: MouseEvent) => {
+          const snap = resizeStartRef.current;
+          if (!snap) return;
+          const dx = (me.clientX - snap.startX) / 60;
+          const dy = (me.clientY - snap.startY) / 60;
+          setSlotScales((prev) => {
+            const next = new Map(prev);
+            snap.snapScales.forEach((base, s) => {
+              if (me.shiftKey) {
+                const d = (dx + dy) / 2;
+                next.set(s, { sx: clamp(base.sx + d), sy: clamp(base.sy + d) });
+              } else {
+                next.set(s, { sx: clamp(base.sx + dx), sy: clamp(base.sy + dy) });
+              }
+            });
+            return next;
+          });
+        };
+        const onUp = () => {
+          resizeStartRef.current = null;
+          document.removeEventListener("mousemove", onMove);
+          document.removeEventListener("mouseup", onUp);
+        };
+        document.addEventListener("mousemove", onMove);
+        document.addEventListener("mouseup", onUp);
+      },
+      [resizingSlots, slotScales],
+    );
+
+    const confirmResize = useCallback(() => {
+      preResizeScalesRef.current = new Map();
+      setResizingSlots(new Set());
+    }, []);
+
+    const cancelResize = useCallback(() => {
+      setSlotScales((prev) => {
+        const next = new Map(prev);
+        preResizeScalesRef.current.forEach((origSc, s) => {
+          if (origSc.sx === 1 && origSc.sy === 1) next.delete(s);
+          else next.set(s, origSc);
+        });
+        return next;
+      });
+      preResizeScalesRef.current = new Map();
+      setResizingSlots(new Set());
+    }, []);
+
+    useEffect(() => {
+      if (resizingSlots.size === 0) return;
+      const handler = (e: KeyboardEvent) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          confirmResize();
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          cancelResize();
+        }
+      };
+      window.addEventListener("keydown", handler);
+      return () => window.removeEventListener("keydown", handler);
+    }, [resizingSlots, confirmResize, cancelResize]);
+
+    const getIconForSlot = useCallback(
+      (slotName: string): string | null => {
+        const idx = slotAssignments.get(slotName);
+        if (idx === undefined || idx >= refineItems.length) return null;
+        return refineItems[idx].cutout;
+      },
+      [slotAssignments, refineItems],
+    );
+
+    const [exportingPng, setExportingPng] = useState(false);
+
+    const handleExportPng = useCallback(async () => {
+      if (!layout || exportingPng) return;
+      setExportingPng(true);
+      try {
+        const { mahjongBoard, effectBoard } = layout;
+        const gap = 40;
+        const totalW =
+          (effectBoard ? effectBoard.width + gap : 0) + mahjongBoard.width;
+        const totalH = Math.max(
+          mahjongBoard.height,
+          effectBoard ? effectBoard.height : 0,
+        );
+
+        const canvas = document.createElement("canvas");
+        canvas.width = totalW;
+        canvas.height = totalH;
+        const ctx = canvas.getContext("2d")!;
+        ctx.fillStyle = "#1a4e3d";
+        ctx.fillRect(0, 0, totalW, totalH);
+
+        const loadImg = (src: string): Promise<HTMLImageElement> =>
+          new Promise((resolve, reject) => {
+            const img = new Image();
+            img.crossOrigin = "anonymous";
+            img.onload = () => resolve(img);
+            img.onerror = reject;
+            img.src = src;
+          });
+
+        let mbOffsetX = 0;
+
+        if (effectBoard) {
+          if (effectBoard.bgUrl) {
+            try {
+              const bg = await loadImg(effectBoard.bgUrl);
+              ctx.drawImage(bg, 0, 0, effectBoard.width, effectBoard.height);
+            } catch { /* skip */ }
+          }
+          for (const layer of effectBoard.layers) {
+            if (layer.staticUrl) {
+              try {
+                const sImg = await loadImg(layer.staticUrl);
+                ctx.drawImage(sImg, 0, 0, effectBoard.width, effectBoard.height);
+              } catch { /* skip */ }
+            }
+            for (const es of layer.slots) {
+              const iconUrl = getIconForSlot(es.slotName);
+              if (!iconUrl) continue;
+              const sc = slotScales.get(es.slotName) ?? { sx: 1, sy: 1 };
+              try {
+                const icon = await loadImg(iconUrl);
+                ctx.drawImage(
+                  icon,
+                  es.x + ((1 - sc.sx) * es.w) / 2,
+                  es.y + ((1 - sc.sy) * es.h) / 2,
+                  es.w * sc.sx,
+                  es.h * sc.sy,
+                );
+              } catch { /* skip */ }
+            }
+          }
+          mbOffsetX = effectBoard.width + gap;
+        }
+
+        try {
+          const mbBg = await loadImg(layout.images.mahjongBg);
+          ctx.drawImage(mbBg, mbOffsetX, 0, mahjongBoard.width, mahjongBoard.height);
+        } catch { /* skip */ }
+
+        for (const slot of mahjongBoard.slots) {
+          const assignedIdx = slotAssignments.get(slot.name);
+          if (assignedIdx === undefined || assignedIdx >= refineItems.length) continue;
+          const sc = slotScales.get(slot.name) ?? { sx: 1, sy: 1 };
+          try {
+            const icon = await loadImg(refineItems[assignedIdx].cutout);
+            ctx.drawImage(
+              icon,
+              mbOffsetX + slot.x + ((1 - sc.sx) * slot.w) / 2,
+              slot.y + ((1 - sc.sy) * slot.h) / 2,
+              slot.w * sc.sx,
+              slot.h * sc.sy,
+            );
+          } catch { /* skip */ }
+        }
+
+        canvas.toBlob((blob) => {
+          if (!blob) return;
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "PSD预览.png";
+          a.click();
+          URL.revokeObjectURL(url);
+        }, "image/png");
+      } finally {
+        setExportingPng(false);
+      }
+    }, [layout, exportingPng, slotAssignments, slotScales, refineItems, getIconForSlot]);
+
+    if (loading) {
+      return (
+        <div className="text-sm text-slate-400">加载PSD模板布局...</div>
+      );
+    }
+
+    if (error || !layout) {
+      return (
+        <div className="text-sm text-red-400">
+          布局加载失败: {error || "未知错误"}
+        </div>
+      );
+    }
+
+    const { mahjongBoard, effectBoard } = layout;
+
+    const gapPx = 16;
+    const padPx = 32;
+    const availableWidth = containerWidth - padPx - (effectBoard ? gapPx : 0);
+    const totalNativeWidth =
+      mahjongBoard.width + (effectBoard ? effectBoard.width : 0);
+    const scale =
+      availableWidth > 0 ? availableWidth / totalNativeWidth : 0.3;
+
+    const mbDisplayW = Math.round(mahjongBoard.width * scale);
+    const mbDisplayH = Math.round(mahjongBoard.height * scale);
+    const ebDisplayW = effectBoard
+      ? Math.round(effectBoard.width * scale)
+      : 0;
+    const ebDisplayH = effectBoard
+      ? Math.round(effectBoard.height * scale)
+      : 0;
+
+    const selectedCount = Array.from(selectedSlots).filter((s) =>
+      slotAssignments.has(s),
+    ).length;
+
+    const previewIdx =
+      previewSlot !== null ? slotAssignments.get(previewSlot) : undefined;
+    const previewItem =
+      previewIdx !== undefined && previewIdx < refineItems.length
+        ? refineItems[previewIdx]
+        : null;
+
+    return (
+      <div ref={containerRef} className="w-full">
+        {containerWidth > 0 && (
+          <div className="overflow-hidden rounded-[20px] bg-slate-100 p-4 dark:bg-slate-700/50">
+            <div className="flex items-center justify-center gap-4">
+              {/* 效果图 artboard (z-layered) */}
+              {effectBoard && (
+                <div
+                  className="relative flex-shrink-0 overflow-hidden rounded-lg"
+                  style={{
+                    width: ebDisplayW,
+                    height: ebDisplayH,
+                    ...(effectBoard.bgUrl
+                      ? {
+                          backgroundImage: `url(${effectBoard.bgUrl})`,
+                          backgroundSize: "100% 100%",
+                        }
+                      : { backgroundColor: "#1a4e3d" }),
+                  }}
+                >
+                  {effectBoard.layers.map((layer, layerIdx) => (
+                    <Fragment key={layer.groupName}>
+                      {layer.staticUrl && (
+                        <img
+                          src={layer.staticUrl}
+                          className="pointer-events-none absolute inset-0 h-full w-full"
+                          style={{ zIndex: layerIdx * 2 + 1 }}
+                          alt=""
+                          draggable={false}
+                        />
+                      )}
+                      {layer.slots.map((es, i) => {
+                        const iconUrl = getIconForSlot(es.slotName);
+                        if (!iconUrl) return null;
+                        const sc = slotScales.get(es.slotName) ?? { sx: 1, sy: 1 };
+                        return (
+                          <img
+                            key={`${es.slotName}-${i}`}
+                            src={iconUrl}
+                            alt={es.slotName}
+                            className="pointer-events-none absolute object-contain"
+                            draggable={false}
+                            style={{
+                              zIndex: layerIdx * 2 + 2,
+                              left: es.x * scale + ((1 - sc.sx) * es.w * scale) / 2,
+                              top: es.y * scale + ((1 - sc.sy) * es.h * scale) / 2,
+                              width: es.w * scale * sc.sx,
+                              height: es.h * scale * sc.sy,
+                            }}
+                          />
+                        );
+                      })}
+                    </Fragment>
+                  ))}
+                </div>
+              )}
+
+              {/* 麻将块 artboard (interactive) */}
+              <div
+                className="relative flex-shrink-0 overflow-hidden rounded-lg"
+                style={{
+                  width: mbDisplayW,
+                  height: mbDisplayH,
+                  backgroundImage: `url(${layout.images.mahjongBg})`,
+                  backgroundSize: "100% 100%",
+                }}
+              >
+                {mahjongBoard.slots.map((slot) => {
+                  const assignedIdx = slotAssignments.get(slot.name);
+                  const hasIcon =
+                    assignedIdx !== undefined &&
+                    assignedIdx < refineItems.length;
+                  const isDragTarget = dragOverSlot === slot.name;
+                  const isSelected = selectedSlots.has(slot.name);
+                  const isResizing = resizingSlots.has(slot.name);
+                  const sc = slotScales.get(slot.name) ?? { sx: 1, sy: 1 };
+
+                  return (
+                    <div
+                      key={slot.name}
+                      className={`absolute rounded-md transition-all ${hasIcon ? "cursor-pointer hover:brightness-110" : ""} ${
+                        isDragTarget
+                          ? "ring-1 ring-blue-400 ring-offset-1"
+                          : ""
+                      } ${isSelected && hasIcon && !isResizing ? "border border-blue-400" : ""}`}
+                      style={{
+                        left: slot.x * scale,
+                        top: slot.y * scale,
+                        width: slot.w * scale,
+                        height: slot.h * scale,
+                      }}
+                      draggable={hasIcon && resizingSlots.size === 0}
+                      onClick={() => handleSlotClick(slot.name)}
+                      onContextMenu={(e) =>
+                        handleSlotContextMenu(e, slot.name)
+                      }
+                      onDragStart={() => handleDragStart(slot.name)}
+                      onDragOver={(e) => handleDragOver(e, slot.name)}
+                      onDragLeave={handleDragLeave}
+                      onDrop={() => handleDrop(slot.name)}
+                      title={slot.name}
+                    >
+                      {hasIcon && (
+                        <img
+                          src={refineItems[assignedIdx].cutout}
+                          alt={slot.name}
+                          className="absolute object-contain"
+                          draggable={false}
+                          style={{
+                            left: ((1 - sc.sx) * slot.w * scale) / 2,
+                            top: ((1 - sc.sy) * slot.h * scale) / 2,
+                            width: slot.w * scale * sc.sx,
+                            height: slot.h * scale * sc.sy,
+                          }}
+                        />
+                      )}
+                      {isResizing && hasIcon && (
+                        <>
+                          <div className="absolute inset-0 rounded-md border border-dashed border-blue-400 pointer-events-none" />
+                          <div
+                            data-resize-handle="1"
+                            className="absolute bottom-0 right-0 z-10 h-3 w-3 translate-x-1/2 translate-y-1/2 cursor-nwse-resize rounded-full bg-blue-500 shadow ring-2 ring-white"
+                            onMouseDown={(e) => handleResizeMouseDown(e, slot.name)}
+                          />
+                          <div className="absolute -top-5 left-0 z-10 rounded bg-black/70 px-1.5 py-0.5 text-[9px] text-white">
+                            {Math.round(sc.sx * 100)}%{sc.sx !== sc.sy ? ` × ${Math.round(sc.sy * 100)}%` : ""}
+                          </div>
+                        </>
+                      )}
+                      {isSelected && hasIcon && (
+                        <span className="absolute right-0.5 top-0.5 flex h-3 w-3 items-center justify-center rounded-sm bg-blue-500">
+                          <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Resize toolbar */}
+            {resizingSlots.size > 0 && (
+              <div className="mt-2 flex items-center justify-end gap-2 px-1">
+                <span className="mr-auto text-[10px] text-slate-400">拖拽角点调整 · Shift 等比</span>
+                <button type="button" className="rounded-md bg-slate-400/60 px-3 py-1 text-[11px] font-medium text-white/80 transition hover:bg-slate-400/80"
+                  onClick={cancelResize}>
+                  取消
+                </button>
+                <button type="button" className="rounded-md bg-blue-500 px-3 py-1 text-[11px] font-medium text-white shadow transition hover:bg-blue-600"
+                  onClick={confirmResize}>
+                  确认
+                </button>
+              </div>
+            )}
+
+            {/* Bottom bar */}
+            <div className="mt-3 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-400">
+                  已选 {selectedCount}
+                </span>
+                <button
+                  type="button"
+                  onClick={deleteSelected}
+                  disabled={selectedCount === 0}
+                  className="text-xs text-red-400 hover:text-red-600 disabled:opacity-30"
+                >
+                  删除选中
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const allSlots = mahjongBoard.slots
+                      .filter((s) => slotAssignments.has(s.name))
+                      .map((s) => s.name);
+                    const allSelected = allSlots.every((s) =>
+                      selectedSlots.has(s),
+                    );
+                    setSelectedSlots(
+                      allSelected ? new Set() : new Set(allSlots),
+                    );
+                  }}
+                  className="text-xs font-medium text-blue-500 hover:text-blue-400 dark:text-blue-400 dark:hover:text-blue-300"
+                >
+                  {selectedCount > 0 &&
+                  selectedCount ===
+                    Array.from(slotAssignments.keys()).length
+                    ? "取消全选"
+                    : "全选"}
+                </button>
+              </div>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleExportPng}
+                  disabled={exportingPng}
+                  className="rounded-lg border border-blue-400 bg-transparent px-3 py-1.5 text-xs font-medium text-blue-500 transition hover:bg-blue-50 disabled:opacity-40 dark:border-blue-400 dark:text-blue-400 dark:hover:bg-blue-900/20"
+                >
+                  {exportingPng ? "导出中..." : "导出PNG"}
+                </button>
+                {onExportPsd && (
+                  <button
+                    type="button"
+                    onClick={onExportPsd}
+                    disabled={exportDisabled}
+                    className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-40"
+                  >
+                    导出为PSD
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Context menu */}
+        {ctxMenu &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              ref={ctxRef}
+              className="fixed z-[9999] min-w-[140px] overflow-hidden rounded-xl border border-slate-200/80 bg-white/95 py-1.5 shadow-xl backdrop-blur-lg dark:border-slate-600 dark:bg-slate-800/95"
+              style={{ left: ctxMenu.x, top: ctxMenu.y }}
+            >
+              <button
+                type="button"
+                className="flex w-full items-center gap-2.5 px-4 py-2 text-left text-xs text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700"
+                onClick={() => {
+                  const targets = new Set<string>();
+                  const snapBefore = new Map<string, { sx: number; sy: number }>();
+                  if (selectedSlots.has(ctxMenu.slotName) && selectedSlots.size > 0) {
+                    selectedSlots.forEach((s) => {
+                      if (slotAssignments.has(s)) {
+                        targets.add(s);
+                        snapBefore.set(s, slotScales.get(s) ?? { sx: 1, sy: 1 });
+                      }
+                    });
+                  } else {
+                    targets.add(ctxMenu.slotName);
+                    snapBefore.set(ctxMenu.slotName, slotScales.get(ctxMenu.slotName) ?? { sx: 1, sy: 1 });
+                    setSelectedSlots(new Set([ctxMenu.slotName]));
+                  }
+                  preResizeScalesRef.current = snapBefore;
+                  setResizingSlots(targets);
+                  setCtxMenu(null);
+                }}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <polyline points="15 3 21 3 21 9" />
+                  <polyline points="9 21 3 21 3 15" />
+                  <line x1="21" y1="3" x2="14" y2="10" />
+                  <line x1="3" y1="21" x2="10" y2="14" />
+                </svg>
+                调整大小
+              </button>
+              <button
+                type="button"
+                className="flex w-full items-center gap-2.5 px-4 py-2 text-left text-xs text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-700"
+                onClick={() => {
+                  const idx = slotAssignments.get(ctxMenu.slotName);
+                  if (idx !== undefined && idx < refineItems.length) {
+                    const a = document.createElement("a");
+                    a.href = refineItems[idx].cutout;
+                    a.download =
+                      refineItems[idx].cutFile ||
+                      `cutout-${ctxMenu.slotName}.png`;
+                    a.click();
+                  }
+                  setCtxMenu(null);
+                }}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                下载抠图
+              </button>
+              <button
+                type="button"
+                className="flex w-full items-center gap-2.5 px-4 py-2 text-left text-xs text-red-500 transition hover:bg-slate-100 dark:text-red-400 dark:hover:bg-slate-700"
+                onClick={() => {
+                  const next = new Map(slotAssignments);
+                  next.delete(ctxMenu.slotName);
+                  pushHistory(next);
+                  setCtxMenu(null);
+                }}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <polyline points="3 6 5 6 21 6" />
+                  <path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2" />
+                </svg>
+                删除
+              </button>
+            </div>,
+            document.body,
+          )}
+
+        {/* Full-size preview */}
+        {previewSlot !== null &&
+          previewItem &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/80"
+              onClick={() => setPreviewSlot(null)}
+            >
+              <button
+                type="button"
+                onClick={() => setPreviewSlot(null)}
+                className="absolute right-4 top-4 flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-white/80 transition hover:bg-white/20"
+              >
+                ✕
+              </button>
+              <img
+                src={previewItem.original}
+                alt="预览"
+                className="max-h-[90vh] max-w-[90vw] object-contain"
+              />
+            </div>,
+            document.body,
+          )}
+      </div>
+    );
+  },
+);
+
+PsdPreview.displayName = "PsdPreview";
+export default PsdPreview;
