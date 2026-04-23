@@ -41,10 +41,20 @@ interface EffectSlotInfo {
   h: number;
 }
 
+interface EffectGoldFrameInfo {
+  slotName: string;
+  url: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 interface EffectGroupLayer {
   groupName: string;
   staticUrl: string;
   slots: EffectSlotInfo[];
+  goldFrames: EffectGoldFrameInfo[];
 }
 
 interface LayoutData {
@@ -415,25 +425,41 @@ export async function GET() {
               tileOverlays.push(...await collectOverlays(tf.children ?? [tf]));
             }
 
-            /* Gold frame overlays from flower folder's gold smart objects */
-            const goldFrameOverlays: sharp.OverlayOptions[] = [];
-            if (flowerFolder?.children) {
-              for (const fLayer of flowerFolder.children) {
-                const pid = fLayer.placedLayer?.id;
-                if (!pid) continue;
-                const slotName = linkedIdToSlot.get(pid);
-                if (!slotName || !slotName.startsWith("金麻将")) continue;
-                const psbData = lfMap.get(pid);
-                if (!psbData) continue;
-                const ftf = fLayer.placedLayer?.transform;
-                if (!ftf || ftf.length < 8) continue;
-                const fb = tfBounds(ftf);
-                const fSlotX = fb.left - ebLeft;
-                const fSlotY = fb.top - ebTop;
-                const fSlotW = fb.right - fb.left;
-                const fSlotH = fb.bottom - fb.top;
-                if (fSlotW <= 0 || fSlotH <= 0) continue;
-                try {
+            const allOverlays = [...shadowOverlays, ...tileOverlays];
+            if (allOverlays.length > 0) {
+              const groupImg = await sharp({
+                create: { width: ebW, height: ebH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+              })
+                .composite(allOverlays)
+                .png({ quality: 80 })
+                .toBuffer();
+              await writeFile(groupStaticPath, groupImg);
+            }
+          }
+
+          /* Gold frame independent layers (not baked into static PNG,
+             rendered as separate <img> in frontend for crisp scaling) */
+          const goldFrames: EffectGoldFrameInfo[] = [];
+          if (flowerFolder?.children) {
+            for (const fLayer of flowerFolder.children) {
+              const pid = fLayer.placedLayer?.id;
+              if (!pid) continue;
+              const slotName = linkedIdToSlot.get(pid);
+              if (!slotName || !slotName.startsWith("金麻将")) continue;
+              const psbData = lfMap.get(pid);
+              if (!psbData) continue;
+              const ftf = fLayer.placedLayer?.transform;
+              if (!ftf || ftf.length < 8) continue;
+              const fb = tfBounds(ftf);
+              const fSlotX = fb.left - ebLeft;
+              const fSlotY = fb.top - ebTop;
+              const fSlotW = fb.right - fb.left;
+              const fSlotH = fb.bottom - fb.top;
+              if (fSlotW <= 0 || fSlotH <= 0) continue;
+
+              const framePath = path.join(CACHE_DIR, `effect-goldframe-${group.name}-${slotName}.png`);
+              try {
+                if (!existsSync(framePath)) {
                   const inner = readPsd(Buffer.from(psbData), {
                     useImageData: true,
                     skipLayerImageData: false,
@@ -443,29 +469,31 @@ export async function GET() {
                   const frameLayer = inner.children.find((c) => c.name === "底框对齐位置");
                   if (!frameLayer?.imageData) continue;
                   const fPng = await layerToPng(frameLayer.imageData);
-                  const sx = fSlotW / inner.width;
-                  const sy = fSlotH / inner.height;
-                  const fx = Math.max(0, fSlotX + Math.round((frameLayer.left || 0) * sx));
-                  const fy = Math.max(0, fSlotY + Math.round((frameLayer.top || 0) * sy));
-                  const fw = Math.round(frameLayer.imageData.width * sx);
-                  const fh = Math.round(frameLayer.imageData.height * sy);
-                  if (fw > 0 && fh > 0) {
-                    const resized = await sharp(fPng).resize(fw, fh, { fit: "fill" }).png().toBuffer();
-                    goldFrameOverlays.push({ input: resized, left: fx, top: fy });
-                  }
-                } catch { /* skip */ }
-              }
-            }
-
-            const allOverlays = [...shadowOverlays, ...tileOverlays, ...goldFrameOverlays];
-            if (allOverlays.length > 0) {
-              const groupImg = await sharp({
-                create: { width: ebW, height: ebH, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
-              })
-                .composite(allOverlays)
-                .png({ quality: 80 })
-                .toBuffer();
-              await writeFile(groupStaticPath, groupImg);
+                  await writeFile(framePath, fPng);
+                }
+                const inner = readPsd(Buffer.from(psbData), {
+                  useImageData: true,
+                  skipLayerImageData: false,
+                  skipCompositeImageData: true,
+                });
+                const frameLayer = inner.children?.find((c) => c.name === "底框对齐位置");
+                if (!frameLayer?.imageData || !inner.width || !inner.height) continue;
+                const sxRatio = fSlotW / inner.width;
+                const syRatio = fSlotH / inner.height;
+                const fx = fSlotX + (frameLayer.left || 0) * sxRatio;
+                const fy = fSlotY + (frameLayer.top || 0) * syRatio;
+                const fw = frameLayer.imageData.width * sxRatio;
+                const fh = frameLayer.imageData.height * syRatio;
+                const frameMtime = statSync(framePath).mtimeMs;
+                goldFrames.push({
+                  slotName,
+                  url: `/api/generated/template/effect-goldframe-${group.name}-${slotName}.png?v=${frameMtime}`,
+                  x: fx,
+                  y: fy,
+                  w: fw,
+                  h: fh,
+                });
+              } catch { /* skip */ }
             }
           }
 
@@ -478,7 +506,7 @@ export async function GET() {
             groupStaticUrl = `/api/generated/template/effect-group-${group.name}.png?v=${statSync(groupStaticPath).mtimeMs}`;
           }
 
-          effectLayers.push({ groupName: group.name, staticUrl: groupStaticUrl, slots: groupSlots });
+          effectLayers.push({ groupName: group.name, staticUrl: groupStaticUrl, slots: groupSlots, goldFrames });
         }
 
         effectData = {

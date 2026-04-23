@@ -37,10 +37,20 @@ interface EffectSlotInfo {
   h: number;
 }
 
+interface EffectGoldFrameInfo {
+  slotName: string;
+  url: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 interface EffectGroupLayer {
   groupName: string;
   staticUrl: string;
   slots: EffectSlotInfo[];
+  goldFrames: EffectGoldFrameInfo[];
 }
 
 interface LayoutData {
@@ -483,6 +493,14 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                 ctx.drawImage(sImg, 0, 0, effectBoard.width, effectBoard.height);
               } catch { /* skip */ }
             }
+            if (layer.goldFrames) {
+              for (const gf of layer.goldFrames) {
+                try {
+                  const fImg = await loadImg(gf.url);
+                  ctx.drawImage(fImg, gf.x, gf.y, gf.w, gf.h);
+                } catch { /* skip */ }
+              }
+            }
             for (const es of layer.slots) {
               const iconUrl = getIconForSlot(es.slotName);
               if (!iconUrl) continue;
@@ -607,11 +625,27 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                         <img
                           src={layer.staticUrl}
                           className="pointer-events-none absolute inset-0 h-full w-full"
-                          style={{ zIndex: layerIdx * 2 + 1 }}
+                          style={{ zIndex: layerIdx * 3 + 1 }}
                           alt=""
                           draggable={false}
                         />
                       )}
+                      {layer.goldFrames?.map((gf, i) => (
+                        <img
+                          key={`gf-${gf.slotName}-${i}`}
+                          src={gf.url}
+                          alt=""
+                          className="pointer-events-none absolute"
+                          draggable={false}
+                          style={{
+                            zIndex: layerIdx * 3 + 2,
+                            left: gf.x * scale,
+                            top: gf.y * scale,
+                            width: gf.w * scale,
+                            height: gf.h * scale,
+                          }}
+                        />
+                      ))}
                       {layer.slots.map((es, i) => {
                         const iconUrl = getIconForSlot(es.slotName);
                         if (!iconUrl) return null;
@@ -624,7 +658,7 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                             className="pointer-events-none absolute object-contain"
                             draggable={false}
                             style={{
-                              zIndex: layerIdx * 2 + 2,
+                              zIndex: layerIdx * 3 + 3,
                               left: es.x * scale + ((1 - sc.sx) * es.w * scale) / 2,
                               top: es.y * scale + ((1 - sc.sy) * es.h * scale) / 2,
                               width: es.w * scale * sc.sx,
