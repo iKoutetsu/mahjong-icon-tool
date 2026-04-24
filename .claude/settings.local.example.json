@@ -1,0 +1,5 @@
+{
+  "env": {
+    "DAVINCI_SPWD": "your-davinci-api-key-here"
+  }
+}
