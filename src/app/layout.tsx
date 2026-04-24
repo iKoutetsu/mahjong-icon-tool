@@ -29,12 +29,12 @@ export default function RootLayout({
       <head>
         <script
           dangerouslySetInnerHTML={{
-            __html: `(function(){try{var d=localStorage.getItem("dark-mode");if(d!=="false")document.documentElement.classList.add("dark");var k=localStorage.getItem("design-ref-studio-davinci-apikey");var kd=localStorage.getItem("design-ref-studio-davinci-apikey-date");var t=new Date();var today=t.getFullYear()+"-"+String(t.getMonth()+1).padStart(2,"0")+"-"+String(t.getDate()).padStart(2,"0");var needLogin=!k||!k.trim()||(kd!==today);if(needLogin){document.documentElement.dataset.needLogin="1"}}catch(e){}})()`,
+            __html: `(function(){try{var d=localStorage.getItem("dark-mode");if(d!=="false")document.documentElement.classList.add("dark");var t=new Date();var today=t.getFullYear()+"-"+String(t.getMonth()+1).padStart(2,"0")+"-"+String(t.getDate()).padStart(2,"0");var dk=localStorage.getItem("design-ref-studio-davinci-apikey");var dkd=localStorage.getItem("design-ref-studio-davinci-apikey-date");var ok=localStorage.getItem("design-ref-studio-apikey");var oke=localStorage.getItem("design-ref-studio-apikey-expiry");var davinciOk=dk&&dk.trim()&&dkd===today;var openaiOk=ok&&ok.trim()&&oke&&today<=oke;var needLogin=!davinciOk||!openaiOk;if(needLogin){document.documentElement.dataset.needLogin="1"}}catch(e){}})()`,
           }}
         />
         <style
           dangerouslySetInnerHTML={{
-            __html: `html[data-need-login] body::before{content:"";position:fixed;inset:0;z-index:99997;background:rgba(0,0,0,0.6);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);transition:opacity 0.15s}html[data-need-login="done"] body::before{opacity:0;pointer-events:none}`,
+            __html: `html[data-need-login] body{overflow:hidden!important}html[data-need-login] body::before{content:"";position:fixed;inset:0;z-index:99997;background:rgba(0,0,0,0.85);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);transition:opacity 0.15s}html[data-need-login="done"] body::before{opacity:0;pointer-events:none}`,
           }}
         />
       </head>

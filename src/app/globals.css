@@ -434,6 +434,41 @@ input:focus, textarea:focus, button:focus-visible {
   transition: box-shadow 0.2s var(--ease-out-expo);
 }
 
+/* === API Key 输入框：避免 password/text 切换时字体和 Chrome 自动填充引起的外观抖动 === */
+input[name="vm-davinci-key"],
+input[name="vm-learnings-key"] {
+  font-family: inherit !important;
+  letter-spacing: normal;
+}
+input[name="vm-davinci-key"]:-webkit-autofill,
+input[name="vm-learnings-key"]:-webkit-autofill,
+input[name="vm-davinci-key"]:-webkit-autofill:hover,
+input[name="vm-learnings-key"]:-webkit-autofill:hover,
+input[name="vm-davinci-key"]:-webkit-autofill:focus,
+input[name="vm-learnings-key"]:-webkit-autofill:focus {
+  -webkit-text-fill-color: inherit !important;
+  -webkit-box-shadow: 0 0 0 1000px transparent inset !important;
+  box-shadow: 0 0 0 1000px transparent inset !important;
+  transition: background-color 9999s ease-in-out 0s, color 9999s ease-in-out 0s;
+  caret-color: currentColor;
+}
+/* 聚焦时：去掉浏览器默认粗描边，边框只由 1px 细线变蓝即可 */
+input[name="vm-davinci-key"]:focus,
+input[name="vm-learnings-key"]:focus,
+input[name="vm-davinci-key"]:focus-visible,
+input[name="vm-learnings-key"]:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+}
+input[name="vm-davinci-key"]:not([data-error]):focus,
+input[name="vm-learnings-key"]:not([data-error]):focus {
+  border-color: #3b82f6 !important;
+}
+input[name="vm-davinci-key"][data-error]:focus,
+input[name="vm-learnings-key"][data-error]:focus {
+  border-color: #ef4444 !important;
+}
+
 /* === Reduced motion === */
 @media (prefers-reduced-motion: reduce) {
   .animate-fade-in-up,
