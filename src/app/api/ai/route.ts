@@ -32,7 +32,13 @@ export async function POST(req: NextRequest) {
         prompt?: string; apiKey?: string; images?: string[];
       };
       const client = getOpenAICompatibleClient(openaiApiKey);
-      if (!client || !classifyPrompt) return NextResponse.json({ error: "缺少参数" }, { status: 400 });
+      if (!classifyPrompt) return NextResponse.json({ error: "缺少参数" }, { status: 400 });
+      if (!client) {
+        return NextResponse.json(
+          { error: "未配置 Learnings API Key。请点击右上角登录后填写。" },
+          { status: 400 },
+        );
+      }
 
       const completion = await client.chat.completions.create({
         model: getOpenAITextModel(),
@@ -60,7 +66,7 @@ export async function POST(req: NextRequest) {
     const openai = getOpenAICompatibleClient(userApiKey);
     if (!openai) {
       return NextResponse.json(
-        { error: "未配置 API Key。请在环境变量中设置 OPENAI_API_KEY，或在设置中填写。" },
+        { error: "未配置 Learnings API Key。请点击右上角登录后填写。" },
         { status: 400 }
       );
     }

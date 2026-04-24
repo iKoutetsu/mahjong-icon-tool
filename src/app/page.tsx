@@ -24,6 +24,7 @@ export default function Home() {
   const [dotPhase, setDotPhase] = useState<"idle" | "stretch" | "settle">("idle");
 
   const wheelLock = useRef(false);
+  const tabsWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -75,17 +76,24 @@ export default function Home() {
     });
   }, []);
 
-  const handleWheel = useCallback((e: React.WheelEvent) => {
-    if (wheelLock.current) return;
-    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-    if (Math.abs(delta) < 15) return;
-    wheelLock.current = true;
-    setActiveIdx((prev) => {
-      const next = delta > 0 ? prev + 1 : prev - 1;
-      if (next < 0 || next >= MODULES.length) return prev;
-      return next;
-    });
-    setTimeout(() => { wheelLock.current = false; }, 500);
+  useEffect(() => {
+    const el = tabsWrapRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (wheelLock.current) return;
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (Math.abs(delta) < 15) return;
+      wheelLock.current = true;
+      setActiveIdx((prev) => {
+        const next = delta > 0 ? prev + 1 : prev - 1;
+        if (next < 0 || next >= MODULES.length) return prev;
+        return next;
+      });
+      setTimeout(() => { wheelLock.current = false; }, 500);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
   }, []);
 
   const dotTrans =
@@ -106,7 +114,7 @@ export default function Home() {
             <span className="text-sm font-bold tracking-wide text-slate-700 dark:text-slate-200">Vita Mahjong</span>
                 </div>
 
-          <div className="flex flex-col items-center gap-2" onWheel={handleWheel}>
+          <div ref={tabsWrapRef} className="flex flex-col items-center gap-2">
             <div className="relative flex items-center rounded-full border border-slate-200/50 bg-slate-500/5 p-[3px] dark:border-slate-700/50 dark:bg-slate-800/40">
               <div
                 className="absolute rounded-full border border-blue-100 bg-blue-50/60 shadow-sm dark:border-slate-600 dark:bg-slate-700/60"

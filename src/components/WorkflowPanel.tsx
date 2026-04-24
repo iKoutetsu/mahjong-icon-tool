@@ -568,11 +568,12 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
     }
 
     const davinciApiKey = typeof window !== "undefined" ? localStorage.getItem(DAVINCI_API_KEY_STORAGE) : null;
-    if (!davinciApiKey?.trim()) {
-      setError("请先点击右上角“登录”，填写 Davinci API Key 后再生图。");
+    const openaiApiKey = typeof window !== "undefined" ? localStorage.getItem(API_KEY_STORAGE) : null;
+    if (!davinciApiKey?.trim() || !openaiApiKey?.trim()) {
+      setError("请先点击右上角“登录”，填写 Davinci 和 Learnings 两个 API Key 后再生图。");
       return;
     }
-    if (!/^[\x20-\x7e]+$/.test(davinciApiKey.trim())) {
+    if (!/^[\x20-\x7e]+$/.test(davinciApiKey.trim()) || !/^[\x20-\x7e]+$/.test(openaiApiKey.trim())) {
       setError("API Key 格式不正确，请检查是否误输入了中文或特殊字符，请重新登录。");
       return;
     }
