@@ -10,3 +10,9 @@ debug-*.log
 .claude/settings.local.json
 # Davinci 生成产物
 davinci_output/
+# TypeScript 增量构建缓存
+tsconfig.tsbuildinfo
+# 本地素材备份（不入库，本地保留）
+public/*.orig.*
+public/*.original.*
+public/*.prev.*

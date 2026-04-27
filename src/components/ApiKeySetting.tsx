@@ -78,6 +78,7 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
   const [showDavinci, setShowDavinci] = useState(false);
   const [showOpenai, setShowOpenai] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [btnHover, setBtnHover] = useState(false);
   const hasStoredKey = useRef(false);
 
   useEffect(() => {
@@ -298,13 +299,31 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
 
   return (
     <div className="relative">
+      {/* 中段橙色光晕：椭圆 radial-gradient，水平窄、垂直略大于按钮，从按钮上下边缘溢出 */}
+      <div
+        aria-hidden
+        className="pointer-events-none absolute inset-x-0 top-0 h-[52px] transition-opacity duration-300 ease-out"
+        style={{
+          background:
+            "radial-gradient(ellipse 38% 100% at 50% 50%, rgba(255,138,40,0.85) 0%, rgba(255,138,40,0.5) 40%, rgba(255,138,40,0) 78%)",
+          filter: "blur(2px)",
+          opacity: btnHover ? 1 : 0,
+        }}
+      />
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="rounded-full border border-blue-100 bg-white/80 px-3 py-1.5 text-sm text-slate-600 transition hover:border-blue-200 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:border-slate-500 dark:hover:text-blue-300"
-      >
-        {hasStoredKey.current ? "已登录" : "登录"}
-      </button>
+        onMouseEnter={() => setBtnHover(true)}
+        onMouseLeave={() => setBtnHover(false)}
+        className="relative h-[46px] w-[62px] translate-y-[3px] bg-[length:100%_100%] bg-center bg-no-repeat transition-[filter] duration-300 ease-out"
+        style={{
+          backgroundImage: "url('/topbar-login.png')",
+          filter: btnHover ? "brightness(1.08)" : undefined,
+        }}
+        title={hasStoredKey.current ? "已登录 · 点击管理" : "登录"}
+        aria-label={hasStoredKey.current ? "已登录" : "登录"}
+      />
+
       {open && typeof document !== "undefined" && createPortal(
         <>
           <div
