@@ -1,0 +1,513 @@
+/* =============================================================================
+   Skin: 草图调整模块（节日麻将工具网页装饰）
+   - 仅作用于 [data-skin="draft"]，其他模块完全不受影响
+   - 三层叠加：paper-base (底板) → paper-texture (纸纹) → frame-wood (木框 9-slice)
+   ============================================================================= */
+
+/* -----------------------------------------------------------------------------
+   三层 9-slice 叠加（资源源尺寸不一致没关系，slice 是按源像素算的）：
+   - frame-wood.png 400×400（老版完美的木框）         → slice=128 / border=32
+   - paper-base.png 512×512（PS 提亮的契合版）         → slice=128 / border=32
+   - paper-texture.png 512×512（预烤半透）              → slice=128 / border=32
+   显示缩放比 32/128 = 0.25 整数倍（1/4）：
+     用整数比例是为了消除木框圆角的锯齿——浏览器双线性采样在整数缩放下
+     不会出现单像素的台阶，反锯齿过渡至少有 1 个完整像素可以渲染。
+     之前 slice=120/border=32 = 0.2667 是无理小数，圆角抗锯齿被压在 1.07 像素内，
+     肉眼可见 stair-step 边缘。
+   层叠顺序（从下到上）:
+     1. ::before  → paper-base.png   (米黄底)         z-index: -2
+     2. ::after   → paper-texture.png(预烤半透明纸纹) z-index: -1
+     3. section bg/border → frame-wood.png (木框)     z-index: auto
+   故意不给 section 加 isolation: isolate / transform 等创建堆叠上下文的属性，
+   这样负 z 伪元素能"沉"到 section 自身 bg/border 之下（CSS 标准画家算法）
+   ============================================================================= */
+
+section[data-skin="draft"] {
+  /* 必须保持透明：负 z 伪元素先画，section 自身 bg 会反过来盖在它们之上 */
+  background-color: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+
+  /* 木框 9-slice，fill 让中央透明区也参与渲染。slice=128 是为了和 border=32 凑成 1/4 整数比 */
+  border: 32px solid transparent !important;
+  border-image: url("/skin/frame-wood.png") 128 fill / 32px / 0 stretch !important;
+  /* border-radius 不影响 border-image 渲染（木框圆角由图本身的 alpha 决定），
+     这里只是给 box-shadow 一个圆角轮廓，让阴影沿木框视觉外缘自然过渡。
+     ~10px 是测过的接近木框 rendered 圆角半径的取值。 */
+  border-radius: 10px !important;
+
+  /* 模块下方紧凑投影（参考用户调整反馈）：
+     收窄弥散范围、贴近模块、阴影色稍重。
+     y=8  / blur=16 / spread=-2 → 阴影沿木框下沿落约 6~10px 一段，不再大范围扩散；
+     alpha=0.40 比之前 0.32 略重，但因为 blur 小、面积小，整体观感更"贴边压线"。 */
+  box-shadow: 0 8px 16px -2px rgba(48, 32, 16, 0.40) !important;
+
+  position: relative !important;
+  /* 注意：禁止使用 isolation/transform/filter，否则负 z 伪元素无法藏到 bg 之下 */
+}
+
+/* paper-base 层（最底） */
+section[data-skin="draft"]::before {
+  content: "";
+  position: absolute;
+  inset: -32px;                           /* 从 padding-box 向外扩到 border-box 边界 */
+  border: 32px solid transparent;
+  border-image: url("/skin/paper-base.png?v=5") 128 fill / 32px / 0 stretch;
+  z-index: -2;
+  pointer-events: none;
+}
+
+/* paper-texture 层（中间）—— SVG fractalNoise 即时生成的米黄色纸纹颗粒
+   不再依赖 paper-texture.png 文件（之前的贴图无论怎么放都会被模块尺寸拉伸糊化，
+   而且角落 alpha 掩膜难和木框圆角精确对齐，常常露白）。
+   实现策略：
+   1. 240×240 的 SVG <feTurbulence stitchTiles="stitch"> 生成可无缝平铺的噪点
+   2. <feColorMatrix> 把灰度噪点映射为「暖棕色 × 低 alpha」的颗粒
+        RGB 锁定 (0.40, 0.28, 0.14) ≈ #665023 暖棕
+        Alpha = 0.03 + 0.10 × noise 区间 [0.03, 0.13]，接近"几乎看不见但确实有"
+   3. background-size: 240px 240px 让颗粒密度恒定，不随模块大小拉伸
+   4. mask-image 用 paper-base.png 自带的 alpha 蒙版裁圆角 —— 噪点形状和木框
+      内圈完全一致，绝不会在木框透明圆角处露出噪点或页面背景。 */
+section[data-skin="draft"]::after {
+  content: "";
+  position: absolute;
+  inset: -32px;
+  background-image: url("data:image/svg+xml;charset=utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='2' stitchTiles='stitch' seed='5'/><feColorMatrix values='0 0 0 0 0.40  0 0 0 0 0.28  0 0 0 0 0.14  0.10 0 0 0 0.03'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+  background-repeat: repeat;
+  background-size: 240px 240px;
+  background-position: 0 0;
+  -webkit-mask-image: url("/skin/paper-base.png?v=5");
+  -webkit-mask-size: 100% 100%;
+  -webkit-mask-repeat: no-repeat;
+  -webkit-mask-position: 0 0;
+  mask-image: url("/skin/paper-base.png?v=5");
+  mask-size: 100% 100%;
+  mask-repeat: no-repeat;
+  mask-position: 0 0;
+  z-index: -1;
+  pointer-events: none;
+}
+
+/* 内部"内边距"补偿：外层 border 占 32px，内部 padding 进一步压小
+   原 16/24 留白过宽（用户反馈："所有模块内的周围留白都太多了"），
+   现在统一压到 6/10，让内容更贴近木框、整个板块更紧凑。 */
+section[data-skin="draft"] > div.p-5,
+section[data-skin="draft"] > div.lg\:p-7 {
+  padding: 6px !important;
+}
+@media (min-width: 1024px) {
+  section[data-skin="draft"] > div.lg\:p-7 {
+    padding: 10px !important;
+  }
+}
+
+/* 紧凑模式（资源输出等内容不多的板块）：内部 padding 再压一档 */
+section[data-skin="draft"][data-skin-compact] > div.p-5,
+section[data-skin="draft"][data-skin-compact] > div.lg\:p-7 {
+  padding: 2px 8px !important;           /* 上下 2，左右 8 */
+}
+@media (min-width: 1024px) {
+  section[data-skin="draft"][data-skin-compact] > div.lg\:p-7 {
+    padding: 4px 12px !important;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 上传拖拽区 (data-skin-zone="upload")                                       */
+/* 选择器写成 [data-skin-zone="upload"][data-skin-zone]（同一属性重复一次）—— */
+/* 草图调整里这个 zone 是 <label>、资源输出里是 <div>，必须同一条规则覆盖；   */
+/* 而 <label> 自带 Tailwind 的 hover:border-blue-300 / hover:bg-blue-50/30，   */
+/* 与下面"蓝→绿"全局覆盖同特异度 (0,3,1) 时排在后面的会赢。                   */
+/* 重复属性把特异度推到 (0,4,1)，对 label / div 都能命中，跨浏览器都吃这套。 */
+/* 中心 #f8ecd6 → 四角 #f8e3c7（同色相，G/B 各压一档让边缘自然变深）         */
+/* -------------------------------------------------------------------------- */
+section[data-skin="draft"] [data-skin-zone="upload"][data-skin-zone] {
+  background:
+    radial-gradient(ellipse at center, #f8ecd6 50%, #f8e3c7 100%) !important;
+  border: 2px dashed #b58a52 !important;
+  border-radius: 14px !important;
+}
+section[data-skin="draft"] [data-skin-zone="upload"][data-skin-zone]:hover {
+  border-color: #8b5a2b !important;
+  background:
+    radial-gradient(ellipse at center, #fcf2e0 50%, #fcebd0 100%) !important;
+}
+section[data-skin="draft"] [data-skin-zone="upload"][data-skin-zone] svg {
+  color: #8b5a2b !important;
+  stroke: #8b5a2b !important;
+}
+section[data-skin="draft"] [data-skin-zone="upload"][data-skin-zone] span,
+section[data-skin="draft"] [data-skin-zone="upload"][data-skin-zone] p {
+  color: #6b4a2b !important;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 历史记录条 (data-skin-zone="history") — 草图设计 / 草图调整 共用           */
+/* 跟 upload 区同色系（用户指定 #f4e8d0，比拖入区中心略浅一档）               */
+/* -------------------------------------------------------------------------- */
+section[data-skin="draft"] [data-skin-zone="history"] {
+  background: #f4e8d0 !important;
+  border: 1.5px solid #b58a52 !important;
+  border-radius: 14px !important;
+}
+section[data-skin="draft"] [data-skin-zone="history"] summary,
+section[data-skin="draft"] [data-skin-zone="history"] button {
+  color: #6b4a2b !important;
+}
+section[data-skin="draft"] [data-skin-zone="history"] svg {
+  color: #8b5a2b !important;
+  stroke: #8b5a2b !important;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 主题名称输入框 (data-skin-zone="theme-input")                              */
+/* 填充 #ecd4ae，线框在此基础上再深一档 (#cdb78c)                             */
+/* 注意：用 input[data-skin-zone="theme-input"] 把元素选择器加上，特异度从    */
+/* 0,0,2,1 提到 0,0,2,2，盖过下面 ".border-blue-100" / ".focus\:border-blue-  */
+/* 400:focus" 的蓝→绿全局覆盖（同特异度时这里在前会输）。                    */
+/* -------------------------------------------------------------------------- */
+section[data-skin="draft"] input[data-skin-zone="theme-input"] {
+  background-color: #ecd4ae !important;
+  border-color: #cdb78c !important;
+  color: #4a2f15 !important;
+}
+section[data-skin="draft"] input[data-skin-zone="theme-input"]::placeholder {
+  color: #8a7250 !important;
+}
+section[data-skin="draft"] input[data-skin-zone="theme-input"]:focus {
+  border-color: #8b5a2b !important;
+  outline: none;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 张数选择按钮 (data-skin-zone="count-button")                                */
+/* 上 #f3e5ca → 下 #f6deb8 渐变（用户指定，整体加深一档）                       */
+/* 选中态保留绿粗边框作为强提示                                                */
+/* -------------------------------------------------------------------------- */
+section[data-skin="draft"] [data-skin-zone="count-button"] {
+  background: linear-gradient(to bottom, #f3e5ca 0%, #f6deb8 100%) !important;
+  border-color: #d1c2a5 !important;
+  box-shadow: none !important;
+}
+section[data-skin="draft"] [data-skin-zone="count-button"]:hover {
+  border-color: #b58a52 !important;
+}
+/* 选中态：4px 粗绿边框 + 顶部稍亮 → 中间 #45641f → 底部稍暗 的微妙明度变化
+   实现原理：border 设 transparent，用 background 的 padding-box / border-box
+   双层渐变模拟带圆角的渐变边框（border-image 无法配合 border-radius）。 */
+section[data-skin="draft"] [data-skin-zone="count-button"][data-skin-active] {
+  border: 4px solid transparent !important;
+  background:
+    linear-gradient(to bottom, #f3e5ca 0%, #f6deb8 100%) padding-box,
+    linear-gradient(to bottom, #557535 0%, #45641f 50%, #3a5418 100%) border-box !important;
+  box-shadow: 0 1px 4px rgba(69, 100, 31, 0.22) !important;
+}
+section[data-skin="draft"] [data-skin-zone="count-button"] p:first-child {
+  color: #8b5a2b !important;                 /* 未选中：中棕色 */
+}
+section[data-skin="draft"] [data-skin-zone="count-button"][data-skin-active] p:first-child {
+  color: #4a2f15 !important;                 /* 选中：最深棕，比未选中更显眼 */
+  font-weight: 800 !important;
+}
+section[data-skin="draft"] [data-skin-zone="count-button"] p:last-child {
+  color: #8b5a2b !important;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 卡片标题文字调成深棕，与纸底协调（用后代选择器，兼容 Sec1 多层嵌套结构）  */
+/* -------------------------------------------------------------------------- */
+section[data-skin="draft"] button.text-lg {
+  color: #4a2f15 !important;
+}
+section[data-skin="draft"] button.text-lg svg {
+  color: #8b5a2b !important;
+  stroke: #8b5a2b !important;
+}
+
+/* Sec1 (草图设计) 内部 div 结构是 px-5 pt-5 而非 p-5，单独补偿 padding */
+section[data-skin="draft"] > div.px-5.pt-5 {
+  padding-left: 16px !important;
+  padding-right: 16px !important;
+  padding-top: 16px !important;
+}
+@media (min-width: 1024px) {
+  section[data-skin="draft"] > div.lg\:px-7.lg\:pt-7 {
+    padding-left: 24px !important;
+    padding-right: 24px !important;
+    padding-top: 24px !important;
+  }
+}
+
+/* ============================================================================
+   草图设计 · 右侧预览区
+   - data-skin-zone="preview-frame" : 外层"米白纸框"——奶油底 + 浅棕线
+   - data-skin-zone="preview-empty" : 仅未生成时的空状态绿底（cover 等比缩放，
+                                       图里已自带"+"图标和提示文字）
+   ============================================================================ */
+
+section[data-skin="draft"] [data-skin-zone="preview-frame"] {
+  background: #f9edd5 !important;
+  background-image: none !important;
+  border: 1.5px solid #c4a880 !important;       /* 浅棕线，比 #b58a52 浅一档 */
+  box-shadow: none !important;                  /* 去掉原 shadow-inner shadow-blue-50 */
+}
+
+/* 绿底贴图 —— 仅用于"未生成"占位状态（preview-empty）
+   关键：preview-greenbase.png 把 "+" 圆形占位图标 与 "输入主题开始生成预览" 文字
+   都烤进了图本身，所以
+   1) HTML 不再渲染那对占位（避免重叠）
+   2) 必须等比缩放（cover），不能 100% 100% 横向压扁圆形图标
+   3) 外层 overflow:hidden + 容器 rounded-lg 会把溢出部分干净地裁到圆角内
+   active 态（瓦片网格 / 切图中）的两个容器我已撤掉 zone 标记，
+   它们继续走 inline 的 #1b4840 纯色背景，不让资产里的 "+" 从瓦片缝隙漏出来 */
+section[data-skin="draft"] [data-skin-zone="preview-empty"] {
+  background-color: transparent !important;
+  background-image: url("/skin/preview-greenbase.png") !important;
+  background-size: cover !important;
+  background-repeat: no-repeat !important;
+  background-position: center !important;
+}
+
+/* 细化 · PSD 预览的外层"留白框"
+   #fdf7ec：与草图设计右侧 #f9edd5 同色相（HSL ~40°），但亮度从 ~91% 提到 ~96%，
+   让它从 paper-base 上"浮"出来更明显，避免和底板糊到一起 */
+section[data-skin="draft"] [data-skin-zone="psd-frame"] {
+  background-color: #fdf7ec !important;
+}
+
+/* 草图设计 · 生成后的瓦片结果卡片（含瓦片网格四周薄边 + 底部"已选/草图调整"操作栏）
+   原本 bg-white 太冷，复用 PSD 框同款 #fdf7ec 暖奶油 */
+section[data-skin="draft"] [data-skin-zone="result-card"] {
+  background-color: #fdf7ec !important;
+}
+
+/* ============================================================================
+   表单 label 字号 & 字重 加粗（参考用户图 2 效果）
+   原 Tailwind: text-sm (14px) + font-medium (500)
+   现:        : 16px + 700  ——— 整体更厚重、有标题感
+   颜色不在这里处理（统一交给下面的 slate→brown 全局色映射）。
+   ============================================================================ */
+section[data-skin="draft"] label {
+  font-size: 16px !important;
+  font-weight: 700 !important;
+  line-height: 1.4 !important;
+}
+/* label 里的次级说明 span（如"（每张含 9 个图标）"）保留次级感：
+   字号小一档、字重轻一档，颜色由 slate→brown 全局映射处理。 */
+section[data-skin="draft"] label > span,
+section[data-skin="draft"] label .font-normal {
+  font-size: 13px !important;
+  font-weight: 500 !important;
+}
+
+/* ============================================================================
+   slate-* 中性灰文字 → 棕色系（仅 section[data-skin="draft"] 内）
+   全板块禁用黑/灰系字，统一用棕色梯度，深浅与原 slate 阶级一一对应。
+   ============================================================================ */
+section[data-skin="draft"] .text-slate-900 { color: #3d2210 !important; }
+section[data-skin="draft"] .text-slate-800 { color: #4a2f15 !important; }
+section[data-skin="draft"] .text-slate-700 { color: #5a3a1c !important; }
+section[data-skin="draft"] .text-slate-600 { color: #6b4a2b !important; }
+section[data-skin="draft"] .text-slate-500 { color: #8a6a3f !important; }
+section[data-skin="draft"] .text-slate-400 { color: #a08560 !important; }
+section[data-skin="draft"] .text-slate-300 { color: #b8a07c !important; }
+/* hover 态 */
+section[data-skin="draft"] .hover\:text-slate-700:hover,
+section[data-skin="draft"] .hover\:text-slate-800:hover,
+section[data-skin="draft"] .hover\:text-slate-900:hover {
+  color: #3d2210 !important;
+}
+
+/* ============================================================================
+   蓝 → 绿 色相统一覆盖（仅 section[data-skin="draft"] 内）
+   主绿 #45641f 取自"1张图"激活态边框中段，按 Tailwind 调色板亮度梯度类比：
+   blue-300/400 → 浅绿 #7a9352~#557535
+   blue-500/600 → 中绿 #45641f
+   blue-700      → 深绿 #3a5418
+   blue-100/200  → 极浅绿色边线 #c4d2a0~#d9e3c1
+   bg-blue-50    → 浅绿米底 #e8efd9
+   全部以 !important 盖在 Tailwind 工具类生成的 CSS 上方
+   ============================================================================ */
+
+/* —— 文字 —— */
+section[data-skin="draft"] .text-blue-300,
+section[data-skin="draft"] .text-blue-400 {
+  color: #557535 !important;
+}
+section[data-skin="draft"] .text-blue-500,
+section[data-skin="draft"] .text-blue-600 {
+  color: #45641f !important;
+}
+section[data-skin="draft"] .text-blue-700 {
+  color: #3a5418 !important;
+}
+section[data-skin="draft"] .hover\:text-blue-300:hover,
+section[data-skin="draft"] .hover\:text-blue-400:hover {
+  color: #45641f !important;
+}
+section[data-skin="draft"] .hover\:text-blue-500:hover,
+section[data-skin="draft"] .hover\:text-blue-600:hover {
+  color: #3a5418 !important;
+}
+
+/* —— 边框 —— */
+section[data-skin="draft"] .border-blue-100 {
+  border-color: #d9e3c1 !important;
+}
+section[data-skin="draft"] .border-blue-200 {
+  border-color: #c4d2a0 !important;
+}
+section[data-skin="draft"] .border-blue-300 {
+  border-color: #afc080 !important;
+}
+section[data-skin="draft"] .border-blue-400 {
+  border-color: #7a9352 !important;
+}
+section[data-skin="draft"] .border-blue-500 {
+  border-color: #45641f !important;
+}
+section[data-skin="draft"] .hover\:border-blue-200:hover,
+section[data-skin="draft"] .hover\:border-blue-300:hover,
+section[data-skin="draft"] .hover\:border-blue-400:hover,
+section[data-skin="draft"] .hover\:border-blue-500:hover {
+  border-color: #45641f !important;
+}
+section[data-skin="draft"] .focus\:border-blue-400:focus {
+  border-color: #45641f !important;
+}
+
+/* —— 浅底色（淡卡片/进度条容器/选中半透明覆层等） —— */
+section[data-skin="draft"] .bg-blue-50 {
+  background-color: #e8efd9 !important;
+}
+section[data-skin="draft"] .bg-blue-50\/30 {
+  background-color: rgba(232, 239, 217, 0.3) !important;
+}
+section[data-skin="draft"] .bg-blue-50\/50 {
+  background-color: rgba(232, 239, 217, 0.5) !important;
+}
+section[data-skin="draft"] .bg-blue-50\/60 {
+  background-color: rgba(232, 239, 217, 0.6) !important;
+}
+section[data-skin="draft"] .bg-blue-500 {
+  background-color: #45641f !important;
+}
+section[data-skin="draft"] .bg-blue-500\/20 {
+  background-color: rgba(69, 100, 31, 0.2) !important;
+}
+section[data-skin="draft"] .hover\:bg-blue-50:hover,
+section[data-skin="draft"] .hover\:bg-blue-50\/30:hover,
+section[data-skin="draft"] .hover\:bg-blue-50\/50:hover {
+  background-color: rgba(232, 239, 217, 0.55) !important;
+}
+section[data-skin="draft"] .hover\:bg-blue-600:hover {
+  background-color: #3a5418 !important;
+}
+
+/* —— 选中态高亮环（瓦片选中时的 ring-blue-400） —— */
+section[data-skin="draft"] .ring-blue-400 {
+  --tw-ring-color: #7a9352 !important;
+}
+
+/* —— Tailwind 渐变停止点（gradient stops） —— */
+/* 注意：原生的 .bg-blue-500 / .bg-cyan-400 只动 background-color，对                    */
+/* Tailwind v3 的 bg-gradient-to-r/-b/-tr/... 没用，因为渐变是通过                       */
+/* --tw-gradient-from / --tw-gradient-to 这两个 CSS 变量驱动的。                         */
+/* 进度条 (草图设计 / 细化) 都是 from-blue-500 to-cyan-400，必须直接改这两个变量。      */
+/* 主绿 #45641f → 浅绿 #a5c073（在 #7a9352 基础上推亮一档，让进度条尾段更"亮泽"）       */
+section[data-skin="draft"] .from-blue-500 {
+  --tw-gradient-from: #45641f var(--tw-gradient-from-position) !important;
+  --tw-gradient-to: rgb(69 100 31 / 0) var(--tw-gradient-to-position) !important;
+  --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to) !important;
+}
+section[data-skin="draft"] .to-cyan-400 {
+  --tw-gradient-to: #a5c073 var(--tw-gradient-to-position) !important;
+}
+/* 主提交按钮兜底 from-blue-600 to-sky-500：开了 data-skin-btn 后会被 PNG 背景覆盖，    */
+/* 这两条是为防御性兜底（避免 skin.css 加载失败时露出蓝色） */
+section[data-skin="draft"] .from-blue-600 {
+  --tw-gradient-from: #3a5418 var(--tw-gradient-from-position) !important;
+  --tw-gradient-to: rgb(58 84 24 / 0) var(--tw-gradient-to-position) !important;
+  --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to) !important;
+}
+section[data-skin="draft"] .to-sky-500 {
+  --tw-gradient-to: #557535 var(--tw-gradient-to-position) !important;
+}
+
+/* ============================================================================
+   按钮皮肤：data-skin-btn  全局生效（不限于 [data-skin="draft"] 区域，登录弹窗也要用）
+   - primary-hero    : 大号主按钮，对应 hero.png（518×61，墨绿胶囊）
+                       用于 h-12 / py-3 等"开始生成 / 登录并开始使用"等高大按钮
+   - primary-medium  : 中号实心按钮，对应 primary.png（113×42，墨绿小胶囊）
+                       用于 h-7 / h-9 / py-2 等"草图调整 / 开始细化 / 导出资源 / 登录"
+   适配策略：
+   - 不用 9-slice（资产为整体胶囊，强行 slice 会截断圆头到任意大小）
+   - 直接用 background-image + background-size: 100% 100% 拉伸贴合
+     （hero/primary 资产的纵横比都偏扁，多数按钮内容容器与之相近，
+      两端的圆头变形幅度肉眼可忽略）
+   - 字色统一 #f6f0d1（用户指定）
+   - hover/active 用 filter brightness 微调，不再依赖渐变
+   - disabled / loading 用 hue-rotate + saturate 制造红灰差异
+   ============================================================================ */
+
+[data-skin-btn="primary-hero"],
+[data-skin-btn="primary-medium"] {
+  background-color: transparent !important;
+  background-image: var(--skin-btn-bg) !important;
+  background-size: 100% 100% !important;
+  background-repeat: no-repeat !important;
+  background-position: center !important;
+  border: 0 !important;
+  border-radius: 0 !important;          /* 圆角由资产本身提供 */
+  box-shadow: none !important;
+  color: #f6f0d1 !important;
+  transition: filter 0.15s ease;
+}
+
+/* hero（开始生成 / 登录并开始使用）保留偏粗 + 文字阴影，强调主 CTA */
+[data-skin-btn="primary-hero"] {
+  --skin-btn-bg: url("/skin/btn-hero.png");
+  font-weight: 700 !important;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.28);
+}
+
+/* medium（草图调整 / 开始细化 / 导出为PSD / 导出资源 / 登录modal）
+   字重对齐线框按钮的 font-medium (500)，去掉文字阴影，整体更轻 */
+[data-skin-btn="primary-medium"] {
+  --skin-btn-bg: url("/skin/btn-primary.png");
+  font-weight: 500 !important;
+  text-shadow: none !important;
+}
+
+/* hover / active 微调亮度 —— filter 直接作用整个元素含背景 */
+[data-skin-btn="primary-hero"]:not([data-skin-state="disabled"]):not([data-skin-state="loading"]):hover,
+[data-skin-btn="primary-medium"]:not([data-skin-state="disabled"]):not([data-skin-state="loading"]):hover {
+  filter: brightness(1.08);
+}
+[data-skin-btn="primary-hero"]:not([data-skin-state="disabled"]):not([data-skin-state="loading"]):active,
+[data-skin-btn="primary-medium"]:not([data-skin-state="disabled"]):not([data-skin-state="loading"]):active {
+  filter: brightness(0.94);
+}
+
+/* disabled：去饱和 + 半透明 + 禁用指针 */
+[data-skin-btn="primary-hero"][data-skin-state="disabled"],
+[data-skin-btn="primary-medium"][data-skin-state="disabled"] {
+  filter: grayscale(0.7) brightness(0.95) opacity(0.55);
+  cursor: not-allowed;
+}
+
+/* loading：把绿色拐到棕色系（取消生成 / 校验中等中间态用）
+   sepia 把整张图压到灰调，再用 saturate 把灰拉成饱和的棕调；
+   hue-rotate 微调方向（-10deg 让色相偏向偏红一点的"暖棕/赭"，避开偏黄的"卡其"）；
+   brightness 0.92 让棕色不刺眼，比绿色版本压暗一档。
+   text 颜色 #f6f0d1（cream）经过同一滤镜会变成奶咖色，与棕色按钮反而更协调。 */
+[data-skin-btn="primary-hero"][data-skin-state="loading"],
+[data-skin-btn="primary-medium"][data-skin-state="loading"] {
+  filter: sepia(0.85) saturate(1.4) hue-rotate(-10deg) brightness(0.92);
+}
+[data-skin-btn="primary-hero"][data-skin-state="loading"]:hover,
+[data-skin-btn="primary-medium"][data-skin-state="loading"]:hover {
+  filter: sepia(0.85) saturate(1.4) hue-rotate(-10deg) brightness(1.0);
+}

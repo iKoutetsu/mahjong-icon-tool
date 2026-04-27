@@ -602,7 +602,7 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
     return (
       <div ref={containerRef} className="w-full">
         {containerWidth > 0 && (
-          <div className="overflow-hidden rounded-[20px] bg-slate-100 p-4 dark:bg-slate-700/50">
+          <div data-skin-zone="psd-frame" className="overflow-hidden rounded-[20px] bg-slate-100 p-4 dark:bg-slate-700/50">
             <div className="flex items-center justify-center gap-4">
               {/* 效果图 artboard (z-layered) */}
               {effectBoard && (
@@ -818,6 +818,8 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                 {onExportPsd && (
                   <button
                     type="button"
+                    data-skin-btn="primary-medium"
+                    data-skin-state={exportDisabled ? "disabled" : "default"}
                     onClick={onExportPsd}
                     disabled={exportDisabled}
                     className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-40"

@@ -1174,7 +1174,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
   return (
     <div className="flex flex-col gap-6">
         {/* ── 1. 草图设计 ── */}
-        <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_20px_60px_rgba(37,99,235,0.10)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
+        <section data-skin="draft" className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_20px_60px_rgba(37,99,235,0.10)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
           <div className="px-5 pt-5 lg:px-7 lg:pt-7">
             <div className="flex items-center gap-3">
               <button type="button" onClick={() => setSec1Open((o) => !o)} className="flex items-center gap-2 text-lg font-semibold text-ink dark:text-slate-200">
@@ -1197,6 +1197,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                 <div>
                   <label className="mb-1.5 block text-sm font-medium text-slate-700">主题名称</label>
                   <input
+                    data-skin-zone="theme-input"
                     type="text"
                     value={theme}
                     onChange={(e) => setTheme(e.target.value)}
@@ -1215,6 +1216,8 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                       <button
                         key={n}
                         type="button"
+                        data-skin-zone="count-button"
+                        data-skin-active={count === n ? "" : undefined}
                         onClick={() => setCount(n)}
                         className={`rounded-xl border-2 px-3 py-3 text-center transition ${
                           count === n
@@ -1242,7 +1245,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                     <button
                       type="button"
                       onClick={clearPrevElements}
-                      className="rounded-md border border-amber-200 bg-white px-2 py-0.5 text-[11px] text-amber-600 hover:bg-amber-50"
+                      className="rounded-md border border-[#7a9352] bg-white px-2.5 py-1 text-[12px] leading-none text-[#45641f] hover:bg-[#e8efd9]"
                     >
                       重置
                     </button>
@@ -1252,6 +1255,8 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                 {/* Submit */}
                 <button
                   type="submit"
+                  data-skin-btn="primary-hero"
+                  data-skin-state={loading ? "loading" : !davinciLoggedIn ? "disabled" : "default"}
                   disabled={!davinciLoggedIn && !loading}
                   className={`h-12 w-full rounded-xl text-sm font-semibold text-white shadow-lg transition hover:opacity-95 ${
                     loading
@@ -1323,12 +1328,12 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                 const safeP = Math.min(histPage, hPages - 1);
                 const hSlice = history.slice(safeP * HP, safeP * HP + HP);
                 return (
-                  <details className="rounded-2xl border border-slate-200 bg-slate-50/80 dark:border-slate-600 dark:bg-slate-700/50">
+                  <details data-skin-zone="history" className="rounded-2xl border border-slate-200 bg-slate-50/80 dark:border-slate-600 dark:bg-slate-700/50">
                     <summary className="flex cursor-pointer items-center justify-between px-4 py-3 text-xs font-semibold text-slate-500 dark:text-slate-400">
                       <span>历史记录 ({history.length})</span>
                       <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                       {!confirmClearSketch ? (
-                        <button type="button" onClick={(e) => { e.preventDefault(); setConfirmClearSketch(true); }} className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-400 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-400">清空</button>
+                        <button type="button" onClick={(e) => { e.preventDefault(); setConfirmClearSketch(true); }} className="rounded-md border border-[#b58a52] bg-white px-2.5 py-1 text-[12px] leading-none text-[#6b4a2b] hover:bg-[#f5e4c0] dark:border-slate-600 dark:bg-slate-700 dark:text-slate-400">清空</button>
                       ) : (
                         <div className="flex items-center gap-1">
                           <span className="text-[10px] text-red-500">确定清空{history.length}条？</span>
@@ -1380,9 +1385,9 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
 
             {/* Right - Preview */}
             <div className={`flex flex-col sticky top-6 ${active ? "self-start" : ""}`}>
-              <div className="flex flex-1 flex-col rounded-2xl border border-slate-200 bg-gradient-to-b from-white to-blue-50/40 p-4 shadow-inner shadow-blue-50">
+              <div data-skin-zone="preview-frame" className="flex flex-1 flex-col rounded-2xl border border-slate-200 bg-gradient-to-b from-white to-blue-50/40 p-4 shadow-inner shadow-blue-50">
                 {active ? (
-                  <div className="flex flex-col overflow-hidden rounded-xl border border-dashed border-blue-200 bg-white dark:border-slate-600 dark:bg-slate-800">
+                  <div data-skin-zone="result-card" className="flex flex-col overflow-hidden rounded-xl border border-dashed border-blue-200 bg-white dark:border-slate-600 dark:bg-slate-800">
                     {/* Tab bar for multi-image: switch between images */}
 
                     {/* Tile grid — mahjong style */}
@@ -1449,6 +1454,8 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                         )}
                         <div className="flex gap-1.5">
                           <button type="button" onClick={placeSelectedTiles} disabled={selectedCount === 0}
+                            data-skin-btn="primary-medium"
+                            data-skin-state={selectedCount === 0 ? "disabled" : "default"}
                             className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-40">
                             草图调整
                           </button>
@@ -1457,13 +1464,9 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                     )}
                   </div>
                 ) : (
-                  <div className="flex flex-1 items-center justify-center rounded-lg" style={{ backgroundColor: "#1b4840" }}>
-                    <div className="flex flex-col items-center gap-3 text-center text-white/40">
-                      <div className="flex h-16 w-16 items-center justify-center rounded-2xl text-2xl bg-white/10">
-                        🀄
-                      </div>
-                      <p className="text-sm">输入主题并点击生成</p>
-                    </div>
+                  <div data-skin-zone="preview-empty" className="flex flex-1 items-center justify-center rounded-lg overflow-hidden" style={{ backgroundColor: "#1b4840" }}>
+                    {/* 占位的"+"图标 与 "输入主题开始生成预览" 文字已烤进 preview-greenbase.png 里，
+                         所以这里不再渲染 HTML 占位元素，避免与资产内容重叠 */}
                   </div>
                 )}
               </div>
@@ -1473,7 +1476,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
 
 
         {/* ── 3. 草图调整 ── */}
-        <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
+        <section data-skin="draft" className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
           <div className="p-5 lg:p-7">
             <button type="button" onClick={() => setSec3Open((o) => !o)} className="flex items-center gap-2 text-lg font-semibold text-ink dark:text-slate-200">
               草图调整 {draftImages.filter(Boolean).length > 0 && <span className="text-sm font-normal text-slate-400">({draftImages.filter(Boolean).length})</span>}
@@ -1484,6 +1487,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
               <div className="mt-4 space-y-3">
                 {/* Upload drop zone */}
                 <label
+                  data-skin-zone="upload"
                   className="flex min-h-[80px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed border-slate-200 bg-slate-50/50 transition hover:border-blue-300 hover:bg-blue-50/30 dark:border-slate-600 dark:bg-slate-700/30 dark:hover:border-blue-500"
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => {
@@ -1960,6 +1964,8 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                             setRefineRetryData(sel);
                             startRefine(sel, types);
                           }}
+                            data-skin-btn="primary-medium"
+                            data-skin-state={(!draftChecked.some(Boolean) || refineProcessing) ? "disabled" : "default"}
                             className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-40">
                             开始细化
                           </button>
@@ -2000,7 +2006,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                   const dhSafe = Math.min(dhPage, dhPages - 1);
                   const dhSlice = draftHistory.slice(dhSafe * DHP, dhSafe * DHP + DHP);
                   return (
-                    <div className="rounded-2xl border border-slate-200 bg-slate-50/80 dark:border-slate-600 dark:bg-slate-700/50">
+                    <div data-skin-zone="history" className="rounded-2xl border border-slate-200 bg-slate-50/80 dark:border-slate-600 dark:bg-slate-700/50">
                       <div className="flex items-center justify-between px-4 py-3">
                         <button type="button" onClick={() => setDhOpen((o) => !o)} className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
                           历史记录 ({draftHistory.length})
@@ -2134,7 +2140,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
 
 
         {/* ── 4. 细化输出 ── */}
-        <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
+        <section data-skin="draft" className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
           <div className="p-5 lg:p-7">
             <button type="button" onClick={() => setSec4Open((o) => !o)} className="flex items-center gap-2 text-lg font-semibold text-ink dark:text-slate-200">
               细化 {refineItems.length > 0 && <span className="text-sm font-normal text-slate-400">({refineItems.length})</span>}
@@ -2276,7 +2282,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
         </section>
 
         {/* ── 5. 资源输出 ── */}
-        <section className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
+        <section data-skin="draft" data-skin-compact="" className="rounded-[28px] border border-white/70 bg-white/80 shadow-[0_12px_40px_rgba(37,99,235,0.06)] backdrop-blur-xl dark:border-slate-700 dark:bg-slate-800/80">
           <div className="p-5 lg:p-7">
             <button type="button" onClick={() => setSec5Open((o) => !o)} className="flex items-center gap-2 text-lg font-semibold text-ink dark:text-slate-200">
               资源输出
@@ -2289,6 +2295,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                   <label className="shrink-0 text-xs font-medium text-slate-500 dark:text-slate-400">文件夹名称</label>
                   <input
                     type="text"
+                    data-skin-zone="theme-input"
                     value={resourceTheme}
                     onChange={(e) => setResourceTheme(e.target.value)}
                     placeholder="输入主题名"
@@ -2297,6 +2304,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                   <span className="text-sm text-slate-400">麻将块</span>
                 </div>
                 <div
+                  data-skin-zone="upload"
                   className={`flex min-h-[120px] flex-col items-center justify-center rounded-2xl border-2 border-dashed transition ${resourcePsd ? "border-green-400 bg-green-50/50 dark:border-green-500 dark:bg-green-900/20" : "border-slate-300 bg-slate-50/60 dark:border-slate-600 dark:bg-slate-700/30"}`}
                   onDragOver={(e) => { e.preventDefault(); e.currentTarget.classList.add("border-blue-400", "bg-blue-50/50"); }}
                   onDragLeave={(e) => { e.currentTarget.classList.remove("border-blue-400", "bg-blue-50/50"); }}
@@ -2334,6 +2342,8 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
 
                 <div className="flex justify-end pr-4">
                   <button type="button"
+                    data-skin-btn="primary-medium"
+                    data-skin-state={resourceExporting ? "loading" : (!resourcePsd || !resourceTheme.trim()) ? "disabled" : "default"}
                     disabled={!resourcePsd || resourceExporting || !resourceTheme.trim()}
                     onClick={async () => {
                       if (!resourcePsd || !resourceTheme.trim()) return;
