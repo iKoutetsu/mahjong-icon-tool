@@ -142,7 +142,7 @@ export default function Home() {
                         : "text-[#f2d8a4]/85 hover:text-[#fff2cb]"
                     }`}
                   >
-                    <span className="translate-y-[1px]">{m.name}</span>
+                    <span className="-translate-y-[1px]">{m.name}</span>
                   </button>
                 ))}
               </div>
