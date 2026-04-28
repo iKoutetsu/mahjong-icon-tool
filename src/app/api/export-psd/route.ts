@@ -11,9 +11,17 @@ ensurePsdInit();
 const GENERATED_DIR = path.join(process.cwd(), "generated");
 const TEMPLATE_PATH = path.join(process.cwd(), "templates", "麻将块设计模板.psd");
 
+interface IconTransform {
+  sx: number; // x 缩放, 1 = 不变
+  sy: number; // y 缩放
+  dx: number; // x 平移, 单位是 canvas 宽度的百分比 (-40..40)
+  dy: number; // y 平移
+}
+
 interface IconEntry {
   url: string;
   layerName: string; // "01"-"36" or "金麻将01"-"金麻将03"
+  transform?: IconTransform; // 缺省 = 不变换
 }
 
 async function fetchImageBuffer(url: string): Promise<Buffer> {
@@ -75,6 +83,112 @@ async function imageToRGBAPadded(
   return { data: new Uint8Array(data), width: info.width, height: info.height };
 }
 
+/**
+ * 把 icon 按照用户在 PSD 预览里手调过的 transform (sx/sy 缩放 + dx/dy 平移)
+ * 渲染到 canvasW × canvasH 的画布上, 模拟前端 CSS:
+ *   <img class="absolute inset-0 h-full w-full object-contain"
+ *        style="transform: translate(dx%, dy%) scale(sx, sy)" />
+ *
+ * 1. 先按 fillRatio 把 icon aspect-fit 进内框 (innerW × innerH)
+ * 2. 按 sx/sy 拉伸 (允许非等比, 不保留 aspect)
+ * 3. 按 dx/dy (canvas 宽高百分比) 平移中心
+ * 4. 超出 canvas 的部分按矩形裁切 (相当于 overflow:hidden)
+ *
+ * 没传 transform 或全等于恒等变换 → 走原 imageToRGBAPadded 快路径.
+ */
+async function imageToRGBATransformed(
+  buf: Buffer,
+  canvasW: number,
+  canvasH: number,
+  fillRatio: number,
+  transform?: IconTransform,
+): Promise<{ data: Uint8Array; width: number; height: number }> {
+  if (
+    !transform ||
+    (transform.sx === 1 && transform.sy === 1 && transform.dx === 0 && transform.dy === 0)
+  ) {
+    return imageToRGBAPadded(buf, canvasW, canvasH, fillRatio);
+  }
+
+  const meta = await sharp(buf).metadata();
+  const iconW = meta.width || canvasW;
+  const iconH = meta.height || canvasH;
+  const iconRatio = iconW / iconH;
+
+  const innerW = Math.max(1, Math.round(canvasW * fillRatio));
+  const innerH = Math.max(1, Math.round(canvasH * fillRatio));
+  const innerRatio = innerW / innerH;
+  let fitW: number;
+  let fitH: number;
+  if (iconRatio > innerRatio) {
+    fitW = innerW;
+    fitH = Math.max(1, Math.round(innerW / iconRatio));
+  } else {
+    fitH = innerH;
+    fitW = Math.max(1, Math.round(innerH * iconRatio));
+  }
+
+  const stretchedW = Math.max(1, Math.round(fitW * transform.sx));
+  const stretchedH = Math.max(1, Math.round(fitH * transform.sy));
+  const cx = canvasW / 2 + (transform.dx / 100) * canvasW;
+  const cy = canvasH / 2 + (transform.dy / 100) * canvasH;
+  const drawX = Math.round(cx - stretchedW / 2);
+  const drawY = Math.round(cy - stretchedH / 2);
+
+  const stretchedIcon = await sharp(buf)
+    .resize(stretchedW, stretchedH, { fit: "fill" })
+    .ensureAlpha()
+    .toBuffer();
+
+  // 计算需要裁掉的区域 (超出 canvas 的部分)
+  const cropLeft = Math.max(0, -drawX);
+  const cropTop = Math.max(0, -drawY);
+  const cropRight = Math.max(0, drawX + stretchedW - canvasW);
+  const cropBottom = Math.max(0, drawY + stretchedH - canvasH);
+
+  const newW = stretchedW - cropLeft - cropRight;
+  const newH = stretchedH - cropTop - cropBottom;
+
+  // 完全溢出 (一个像素都不剩) → 返回纯透明画布
+  if (newW <= 0 || newH <= 0) {
+    const blank = await sharp({
+      create: {
+        width: canvasW,
+        height: canvasH,
+        channels: 4,
+        background: { r: 0, g: 0, b: 0, alpha: 0 },
+      },
+    })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    return { data: new Uint8Array(blank.data), width: blank.info.width, height: blank.info.height };
+  }
+
+  let toComposite = stretchedIcon;
+  let composeLeft = drawX;
+  let composeTop = drawY;
+  if (cropLeft || cropTop || cropRight || cropBottom) {
+    toComposite = await sharp(stretchedIcon)
+      .extract({ left: cropLeft, top: cropTop, width: newW, height: newH })
+      .toBuffer();
+    composeLeft = drawX + cropLeft;
+    composeTop = drawY + cropTop;
+  }
+
+  const { data, info } = await sharp({
+    create: {
+      width: canvasW,
+      height: canvasH,
+      channels: 4,
+      background: { r: 0, g: 0, b: 0, alpha: 0 },
+    },
+  })
+    .composite([{ input: toComposite, left: composeLeft, top: composeTop }])
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  return { data: new Uint8Array(data), width: info.width, height: info.height };
+}
+
 function createIconPSB(
   rgba: { data: Uint8Array; width: number; height: number },
 ): Uint8Array {
@@ -113,9 +227,13 @@ export async function POST(req: NextRequest) {
     });
 
     const iconMap = new Map<string, string>();
-    for (const { url, layerName } of icons) {
+    const transformMap = new Map<string, IconTransform>();
+    for (const { url, layerName, transform } of icons) {
       if (url) iconMap.set(layerName, url);
+      if (transform) transformMap.set(layerName, transform);
     }
+    // 用 placedLayer.id 反向查找 transform (用于效果图同步)
+    const transformByPid = new Map<string, IconTransform>();
 
     const board = psd.children?.find((c) => c.name === "麻将块");
     if (!board?.children) {
@@ -151,11 +269,15 @@ export async function POST(req: NextRequest) {
         const pid = layer.placedLayer?.id;
         if (!pid || !iconMap.has(layer.name!)) continue;
         const url = iconMap.get(layer.name!)!;
+        const userTf = transformMap.get(layer.name!);
+        if (userTf) transformByPid.set(pid, userTf);
         try {
           const imgBuf = await fetchImageBuffer(url);
           const soW = layer.placedLayer!.width || 246;
           const soH = layer.placedLayer!.height || 301;
-          const rgbaPadded = await imageToRGBAPadded(imgBuf, soW, soH);
+          // 把用户调过的 transform 烤进 linked file 的 icon 画布:
+          // 这样不用动 placedLayer.transform / 不会破坏 slot 在 artboard 上的占位.
+          const rgbaPadded = await imageToRGBATransformed(imgBuf, soW, soH, 0.85, userTf);
           const lf = lfMap.get(pid);
           if (lf) lf.data = createIconPSB(rgbaPadded);
           updatedIcons.set(pid, imgBuf);
@@ -170,7 +292,8 @@ export async function POST(req: NextRequest) {
               layer.top = b.top;
               layer.right = b.right;
               layer.bottom = b.bottom;
-              layer.imageData = await imageToRGBAPadded(imgBuf, tw, th);
+              // layer.imageData 是 PS 之外的看图工具用的栅格化缓存, 也要应用 transform 才一致.
+              layer.imageData = await imageToRGBATransformed(imgBuf, tw, th, 0.85, userTf);
             }
           }
         } catch (err) {
@@ -185,6 +308,8 @@ export async function POST(req: NextRequest) {
         const goldName = `金麻将${layer.name!}`;
         if (!pid || !iconMap.has(goldName)) continue;
         const url = iconMap.get(goldName)!;
+        const userTf = transformMap.get(goldName);
+        if (userTf) transformByPid.set(pid, userTf);
         try {
           const imgBuf = await fetchImageBuffer(url);
           const lf = lfMap.get(pid);
@@ -202,7 +327,7 @@ export async function POST(req: NextRequest) {
           if (iconLayer) {
             const iW = (iconLayer.right || 0) - (iconLayer.left || 0);
             const iH = (iconLayer.bottom || 0) - (iconLayer.top || 0);
-            const rgba = await imageToRGBAPadded(imgBuf, iW || 233, iH || 249);
+            const rgba = await imageToRGBATransformed(imgBuf, iW || 233, iH || 249, 0.85, userTf);
             iconLayer.imageData = rgba;
           }
 
@@ -219,7 +344,7 @@ export async function POST(req: NextRequest) {
               layer.top = b.top;
               layer.right = b.right;
               layer.bottom = b.bottom;
-              layer.imageData = await imageToRGBAPadded(imgBuf, tw, th);
+              layer.imageData = await imageToRGBATransformed(imgBuf, tw, th, 0.85, userTf);
             }
           }
         } catch (err) {
@@ -235,6 +360,7 @@ export async function POST(req: NextRequest) {
         for (const layer of layers) {
           if (layer.placedLayer?.id && updatedIcons.has(layer.placedLayer.id)) {
             const imgBuf = updatedIcons.get(layer.placedLayer.id)!;
+            const userTf = transformByPid.get(layer.placedLayer.id);
             const tf = layer.placedLayer.transform;
             if (tf && tf.length >= 8) {
               const b = transformBounds(tf);
@@ -246,7 +372,7 @@ export async function POST(req: NextRequest) {
                   layer.top = b.top;
                   layer.right = b.right;
                   layer.bottom = b.bottom;
-                  layer.imageData = await imageToRGBAPadded(imgBuf, tw, th);
+                  layer.imageData = await imageToRGBATransformed(imgBuf, tw, th, 0.85, userTf);
                 } catch { /* skip */ }
               }
             }

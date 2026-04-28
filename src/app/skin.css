@@ -36,7 +36,7 @@ section[data-skin="draft"] {
      - 外缘 AA 区: alpha 跟随 frame, RGB 也是木色, 抗锯齿后边缘自然过渡到背景, 不再泛白.
      - 内圈: paper-base + 50% 不透明度的 paper-texture 合成完成, 噪点纹理保留. */
   border: 32px solid transparent !important;
-  border-image: url("/skin/module-bg.png?v=1") 128 fill / 32px / 0 stretch !important;
+  border-image: url("/skin/module-bg.png?v=2") 128 fill / 32px / 0 stretch !important;
   /* border-radius 不影响 border-image 渲染（木框圆角由图本身的 alpha 决定），
      这里只是给 box-shadow 一个圆角轮廓，让阴影沿木框视觉外缘自然过渡。
      ~10px 是测过的接近木框 rendered 圆角半径的取值。 */
@@ -140,9 +140,13 @@ section[data-skin="draft"] input[data-skin-zone="theme-input"] {
 section[data-skin="draft"] input[data-skin-zone="theme-input"]::placeholder {
   color: #8a7250 !important;
 }
-section[data-skin="draft"] input[data-skin-zone="theme-input"]:focus {
+section[data-skin="draft"] input[data-skin-zone="theme-input"]:focus,
+section[data-skin="draft"] input[data-skin-zone="theme-input"]:focus-visible {
   border-color: #8b5a2b !important;
-  outline: none;
+  outline: none !important;
+  /* 关掉 globals.css 里全局 input:focus 的蓝色 box-shadow ring,
+     避免在棕色 border 之外再叠一圈"外框", 出现双框观感. */
+  box-shadow: none !important;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -217,6 +221,37 @@ section[data-skin="draft"] [data-skin-zone="preview-frame"] {
   background-image: none !important;
   border: 1.5px solid #c4a880 !important;       /* 浅棕线，比 #b58a52 浅一档 */
   box-shadow: none !important;                  /* 去掉原 shadow-inner shadow-blue-50 */
+
+  /* 让绿色底直接贴到线框内沿: 取消 p-4 padding, 同时 overflow:hidden + 自身 rounded-2xl
+     会把所有内层(可能是带sharp 角的 tile 容器或 preview-empty)统一裁成 16px 圆角,
+     这样"绿色底导角 = 线框导角", 不再有两层不同弧度并列的视觉差. */
+  padding: 0 !important;
+  overflow: hidden !important;
+}
+
+/* preview-empty (空状态绿底贴图): 不要自己的 rounded-lg, 由 preview-frame 裁切 */
+section[data-skin="draft"] [data-skin-zone="preview-frame"] > [data-skin-zone="preview-empty"] {
+  border-radius: 0 !important;
+}
+
+/* 生成后的 result-card: 透明 bg + 0 边框 + 0 圆角, 让里面的绿色 tile 容器直接对线框 */
+section[data-skin="draft"] [data-skin-zone="preview-frame"] > [data-skin-zone="result-card"] {
+  background-color: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+}
+
+/* result-card 的第一个 div 子级 = 绿色 tile 容器或 "切图中..." 占位.
+   去掉它自己的 rounded-lg, 全靠 preview-frame 的 overflow:hidden 来产生 16px 圆角. */
+section[data-skin="draft"] [data-skin-zone="preview-frame"] > [data-skin-zone="result-card"] > div:first-child {
+  border-radius: 0 !important;
+}
+
+/* 底部操作栏 ("已选 N / 全选 / 草图调整"): 由于 preview-frame 没了 padding,
+   需要给操作栏自己一点左右内边距, 否则文字/按钮会贴到线框. */
+section[data-skin="draft"] [data-skin-zone="preview-frame"] > [data-skin-zone="result-card"] > div:nth-child(2) {
+  padding-left: 12px !important;
+  padding-right: 12px !important;
 }
 
 /* 绿底贴图 —— 仅用于"未生成"占位状态（preview-empty）
@@ -474,15 +509,17 @@ section[data-skin="draft"] .to-sky-500 {
   cursor: not-allowed;
 }
 
-/* loading：取消生成态从主绿色按钮向右偏移到青绿色系。
-   用户指定方向：在“开始生成”绿色基础上色相右移约 72 点，目标近似 #2a6762。 */
+/* loading：取消生成态从主绿色按钮向更深、更冷的青绿色系偏移。
+   目标色 #224e46 (HSL 168°/39%/22%) — 比之前 #2a6762 再降一档亮度和饱和度。
+   底图 btn-hero/btn-primary 的胶囊色约 #45641f (HSL 83°/53%/26%)，
+   需要 +85° 色相、~0.74 饱和度、~0.84 亮度才能落到 #224e46 附近。 */
 [data-skin-btn="primary-hero"][data-skin-state="loading"],
 [data-skin-btn="primary-medium"][data-skin-state="loading"] {
-  filter: hue-rotate(72deg) saturate(0.88) brightness(0.92) contrast(1.04);
+  filter: hue-rotate(85deg) saturate(0.74) brightness(0.84) contrast(1.06);
 }
 [data-skin-btn="primary-hero"][data-skin-state="loading"]:hover,
 [data-skin-btn="primary-medium"][data-skin-state="loading"]:hover {
-  filter: hue-rotate(72deg) saturate(0.92) brightness(1.0) contrast(1.04);
+  filter: hue-rotate(85deg) saturate(0.78) brightness(0.92) contrast(1.06);
 }
 
 /* ============================================================================

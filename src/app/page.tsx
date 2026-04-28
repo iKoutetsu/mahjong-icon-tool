@@ -72,7 +72,7 @@ export default function Home() {
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col bg-[radial-gradient(circle_at_top,_rgba(96,165,250,0.10),_transparent_32%),linear-gradient(180deg,_#f0f4f8_0%,_#e8edf4_100%)] dark:bg-[radial-gradient(circle_at_top,_rgba(30,58,138,0.3),_transparent_32%),linear-gradient(180deg,_#0f172a_0%,_#1e293b_100%)]">
+    <div className="flex h-screen flex-col bg-[radial-gradient(circle_at_top,_rgba(96,165,250,0.10),_transparent_32%),linear-gradient(180deg,_#f0f4f8_0%,_#e8edf4_100%)] dark:bg-[radial-gradient(circle_at_top,_rgba(30,58,138,0.3),_transparent_32%),linear-gradient(180deg,_#0f172a_0%,_#1e293b_100%)]">
 
       {/* ── Top Navigation Bar ── */}
       <header
@@ -155,9 +155,11 @@ export default function Home() {
         </div>
       </header>
 
-      {/* ── Main Content — horizontal slide carousel ── */}
+      {/* ── Main Content — horizontal slide carousel ──
+          - 让 <main> 自身成为滚动容器: 横向 hidden 防止木轮播溢出, 纵向 auto 让内容超长时滚动
+          - 整页 (html/body) 不再滚动, 因此木色滚动条只出现在 header 下方, 不再压到顶栏木块 */}
       <main
-        className="relative z-0 flex-1 overflow-hidden bg-cover bg-center bg-no-repeat bg-fixed"
+        className="relative z-0 flex-1 overflow-y-auto overflow-x-hidden bg-cover bg-center bg-no-repeat bg-fixed"
         style={{ backgroundImage: "url('/bg.jpg')" }}
       >
         <div

@@ -80,6 +80,9 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
   const [verifying, setVerifying] = useState(false);
   const [btnHover, setBtnHover] = useState(false);
   const hasStoredKey = useRef(false);
+  // 是否已经持久化了 Learnings Key（勾"记住 30 天"且仍在有效期内）。
+  // 为 true 时登出会保留 Learnings, 重新登录的表单也只展示 Davinci 那一项。
+  const [learningsSaved, setLearningsSaved] = useState(false);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -90,6 +93,7 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
 
     const bothPresent = !!d.value && !!o.value;
     hasStoredKey.current = bothPresent;
+    setLearningsSaved(!!o.value);
 
     if (d.expired || o.expired) {
       setExpired(true);
@@ -139,16 +143,23 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
     if (typeof window === "undefined") return;
     if (verifying) return;
     const dv = davinciValue.trim();
-    const ov = openaiValue.trim();
+    // Learnings 若已记住, 用户可以不再填; 直接从 localStorage 拉取做校验
+    let ov = openaiValue.trim();
+    if (!ov && learningsSaved) {
+      ov = (localStorage.getItem(OPENAI_KEY)?.trim() || "");
+    }
 
     if (!dv || !ov) {
-      alert("请同时填写 Davinci 和 Learnings 两个 API Key。");
+      alert(learningsSaved
+        ? "请填写 Davinci API Key。"
+        : "请同时填写 Davinci 和 Learnings 两个 API Key。");
       return;
     }
 
     // 第一层：结构校验，错误写入 state 并保留用户输入
     const dErr = validateDavinci(dv);
-    const oErr = validateLearnings(ov);
+    // Learnings 若来自 localStorage (用户没改), 不必再做格式校验, 因为之前登录通过过
+    const oErr = openaiValue.trim() ? validateLearnings(ov) : null;
     setDavinciError(dErr);
     setOpenaiError(oErr);
     if (dErr || oErr) return;
@@ -205,15 +216,32 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
   };
 
   const logout = () => {
-    if (!window.confirm("确定登出？登出后需要重新输入两个 API Key 才能使用。")) return;
+    // 文案与行为按"是否记住 Learnings 30 天"区分:
+    //   - 勾选了记住: 仅清 Davinci, Learnings 在 30 天内仍可复用
+    //   - 未勾选记住: 两个 key 都清掉, 与原行为一致
+    const keepLearnings = rememberLongTerm;
+    const msg = keepLearnings
+      ? "确定登出？登出后需要重新输入 Davinci API Key（Learnings Key 已记住，30 天内无需再填）。"
+      : "确定登出？登出后需要重新输入两个 API Key 才能使用。";
+    if (!window.confirm(msg)) return;
+
     setDavinciValue("");
-    setOpenaiValue("");
     setDavinciError(null);
-    setOpenaiError(null);
     localStorage.removeItem(DAVINCI_KEY);
     localStorage.removeItem(DAVINCI_DATE);
-    localStorage.removeItem(OPENAI_KEY);
-    localStorage.removeItem(OPENAI_EXPIRY);
+
+    if (keepLearnings) {
+      // 重新校验 Learnings 是否仍在有效期; 过期则同步清除
+      const reloaded = loadOpenaiKey();
+      setLearningsSaved(!!reloaded.value);
+    } else {
+      setOpenaiValue("");
+      setOpenaiError(null);
+      localStorage.removeItem(OPENAI_KEY);
+      localStorage.removeItem(OPENAI_EXPIRY);
+      setLearningsSaved(false);
+    }
+
     hasStoredKey.current = false;
     onStatusChange?.(false);
     // 登出后保留弹窗打开状态，此时分支会自动切回登录表单，等用户重新输入
@@ -296,7 +324,8 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
     );
   }
 
-  const bothFilled = davinciValue.trim().length > 0 && openaiValue.trim().length > 0;
+  // 是否可以提交: Davinci 必填; Learnings 已被记住时不需要再填, 没记住才需要填
+  const bothFilled = davinciValue.trim().length > 0 && (learningsSaved || openaiValue.trim().length > 0);
 
   return (
     <div className="relative">
@@ -358,8 +387,13 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
 
               {hasStoredKey.current && !expired ? (
                 <div className="flex flex-col items-center gap-3 pt-1 pb-2">
-                  <div className="flex items-center gap-2 text-xs" style={{ color: "#5a3a1c" }}>
-                    <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: "#5a8c2a" }} />
+                  {/* 把绿点 absolute 摆在"已登录"文字左侧, 让文字本身保持 horizontal-center,
+                      与下方"登出"/"关闭"按钮的文字垂直对齐. */}
+                  <div className="relative inline-flex items-center justify-center text-xs" style={{ color: "#5a3a1c" }}>
+                    <span
+                      className="absolute inline-block h-1.5 w-1.5 rounded-full"
+                      style={{ background: "#5a8c2a", left: "-12px", top: "50%", transform: "translateY(-50%)" }}
+                    />
                     已登录
                   </div>
                   <button
@@ -436,38 +470,69 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
                 <div className="mt-1 text-[11px]" style={{ color: "#dc2626" }}>{davinciError}</div>
               )}
 
-              <label className="mb-1.5 mt-3 block text-xs font-medium" style={{ color: "#334155" }}>
-                Learnings API Key
-              </label>
-              <div className="relative">
-                <input
-                  type={showOpenai ? "text" : "password"}
-                  name="vm-learnings-key"
-                  value={openaiValue}
-                  onChange={(e) => { setOpenaiValue(e.target.value); if (openaiError) setOpenaiError(null); }}
-                  placeholder="输入 Learnings API Key"
-                  className="w-full rounded-lg px-3 py-2 pr-9 text-sm outline-none"
+              {/* Learnings Key 已经被记住时不再展示输入框, 只显示一行简单提示;
+                  用户想换 Key 可点"清除并重新输入"按钮把 storage 清掉, 让输入框重新出现. */}
+              {learningsSaved ? (
+                <div className="mt-3 flex items-center justify-between rounded-lg px-3 py-2 text-[11px]"
                   style={{
-                    background: "rgba(255, 255, 255, 0.58)",
-                    color: "#0f172a",
-                    border: `1px solid ${openaiError ? "#ef4444" : "rgba(203, 213, 225, 0.9)"}`,
-                  }}
-                  onKeyDown={(e) => { if (e.key === "Enter" && bothFilled) save(); }}
-                  {...NO_AUTOFILL_PROPS}
-                  {...(openaiError ? { "data-error": "1" } : {})}
-                />
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={() => setShowOpenai((v) => !v)}
-                  aria-label={showOpenai ? "隐藏 Key" : "显示 Key"}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 flex h-6 w-6 items-center justify-center rounded hover:bg-slate-500/10"
-                >
-                  <EyeIcon off={!showOpenai} color="#64748b" />
-                </button>
-              </div>
-              {openaiError && (
-                <div className="mt-1 text-[11px]" style={{ color: "#dc2626" }}>{openaiError}</div>
+                    background: "rgba(255, 255, 255, 0.45)",
+                    border: "1px solid rgba(203, 213, 225, 0.7)",
+                    color: "#5a3a1c",
+                  }}>
+                  <span>
+                    Learnings API Key 已记住，<b>30 天</b>内无需再填
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      localStorage.removeItem(OPENAI_KEY);
+                      localStorage.removeItem(OPENAI_EXPIRY);
+                      setOpenaiValue("");
+                      setOpenaiError(null);
+                      setLearningsSaved(false);
+                    }}
+                    className="text-[11px] font-medium transition"
+                    style={{ color: "#45641f", textDecoration: "underline" }}
+                  >
+                    重新输入
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <label className="mb-1.5 mt-3 block text-xs font-medium" style={{ color: "#334155" }}>
+                    Learnings API Key
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showOpenai ? "text" : "password"}
+                      name="vm-learnings-key"
+                      value={openaiValue}
+                      onChange={(e) => { setOpenaiValue(e.target.value); if (openaiError) setOpenaiError(null); }}
+                      placeholder="输入 Learnings API Key"
+                      className="w-full rounded-lg px-3 py-2 pr-9 text-sm outline-none"
+                      style={{
+                        background: "rgba(255, 255, 255, 0.58)",
+                        color: "#0f172a",
+                        border: `1px solid ${openaiError ? "#ef4444" : "rgba(203, 213, 225, 0.9)"}`,
+                      }}
+                      onKeyDown={(e) => { if (e.key === "Enter" && bothFilled) save(); }}
+                      {...NO_AUTOFILL_PROPS}
+                      {...(openaiError ? { "data-error": "1" } : {})}
+                    />
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={() => setShowOpenai((v) => !v)}
+                      aria-label={showOpenai ? "隐藏 Key" : "显示 Key"}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 flex h-6 w-6 items-center justify-center rounded hover:bg-slate-500/10"
+                    >
+                      <EyeIcon off={!showOpenai} color="#64748b" />
+                    </button>
+                  </div>
+                  {openaiError && (
+                    <div className="mt-1 text-[11px]" style={{ color: "#dc2626" }}>{openaiError}</div>
+                  )}
+                </>
               )}
               <div className="mb-3" />
 

@@ -86,11 +86,19 @@ interface PsdPreviewProps {
   refineItems: RefineItem[];
   refineItemTypes: ("normal" | "gold")[];
   onSlotAssignmentChange?: (assignments: Map<string, number>) => void;
+  onSlotTransformsChange?: (
+    scales: Map<string, { sx: number; sy: number }>,
+    offsets: Map<string, { dx: number; dy: number }>,
+  ) => void;
   onExportPsd?: () => void;
   exportDisabled?: boolean;
 }
 
-type HistoryEntry = Map<string, number>;
+type HistoryEntry = {
+  assignments: Map<string, number>;
+  scales: Map<string, { sx: number; sy: number }>;
+  offsets: Map<string, { dx: number; dy: number }>;
+};
 
 const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
   (
@@ -98,6 +106,7 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
       refineItems,
       refineItemTypes,
       onSlotAssignmentChange,
+      onSlotTransformsChange,
       onExportPsd,
       exportDisabled,
     },
@@ -115,57 +124,84 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
     const [selectedSlots, setSelectedSlots] = useState<Set<string>>(new Set());
 
     /* ── Undo / Redo ── */
-    const historyRef = useRef<HistoryEntry[]>([new Map()]);
+    const historyRef = useRef<HistoryEntry[]>([
+      { assignments: new Map(), scales: new Map(), offsets: new Map() },
+    ]);
     const historyIdxRef = useRef(0);
 
-    const pushHistory = useCallback(
-      (next: Map<string, number>) => {
-        const trimmed = historyRef.current.slice(
-          0,
-          historyIdxRef.current + 1,
-        );
-        trimmed.push(new Map(next));
-        historyRef.current = trimmed;
-        historyIdxRef.current = trimmed.length - 1;
-        setSlotAssignments(next);
-        onSlotAssignmentChange?.(next);
+    const cloneEntry = (e: HistoryEntry): HistoryEntry => ({
+      assignments: new Map(e.assignments),
+      scales: new Map(e.scales),
+      offsets: new Map(e.offsets),
+    });
+
+    const applyEntry = useCallback(
+      (e: HistoryEntry) => {
+        const cloned = cloneEntry(e);
+        setSlotAssignments(cloned.assignments);
+        setSlotScales(cloned.scales);
+        setSlotOffsets(cloned.offsets);
+        onSlotAssignmentChange?.(cloned.assignments);
       },
       [onSlotAssignmentChange],
+    );
+
+    const pushHistory = useCallback(
+      (entry: HistoryEntry) => {
+        const trimmed = historyRef.current.slice(0, historyIdxRef.current + 1);
+        trimmed.push(cloneEntry(entry));
+        historyRef.current = trimmed;
+        historyIdxRef.current = trimmed.length - 1;
+        applyEntry(entry);
+      },
+      [applyEntry],
     );
 
     const undo = useCallback(() => {
       if (historyIdxRef.current <= 0) return;
       historyIdxRef.current -= 1;
-      const prev = new Map(historyRef.current[historyIdxRef.current]);
-      setSlotAssignments(prev);
-      onSlotAssignmentChange?.(prev);
-    }, [onSlotAssignmentChange]);
+      applyEntry(historyRef.current[historyIdxRef.current]);
+    }, [applyEntry]);
 
     const redo = useCallback(() => {
       if (historyIdxRef.current >= historyRef.current.length - 1) return;
       historyIdxRef.current += 1;
-      const next = new Map(historyRef.current[historyIdxRef.current]);
-      setSlotAssignments(next);
-      onSlotAssignmentChange?.(next);
-    }, [onSlotAssignmentChange]);
+      applyEntry(historyRef.current[historyIdxRef.current]);
+    }, [applyEntry]);
 
-    /* ── Keyboard shortcuts ── */
+    /* ── Keyboard shortcuts ──
+     * 注意: 按住 Shift 时 e.key 会变大写 ("Z"), 所以要用 toLowerCase 兜底,
+     * 否则 Ctrl/Cmd + Shift + Z 永远命中不到 redo. */
     useEffect(() => {
       const handler = (e: KeyboardEvent) => {
-        if ((e.ctrlKey || e.metaKey) && e.key === "z") {
+        const mod = e.ctrlKey || e.metaKey;
+        if (!mod) return;
+        const key = e.key.toLowerCase();
+        if (key === "z") {
           e.preventDefault();
           if (e.shiftKey) redo();
           else undo();
+        } else if (key === "y" && !e.shiftKey) {
+          e.preventDefault();
+          redo();
         }
       };
       window.addEventListener("keydown", handler);
       return () => window.removeEventListener("keydown", handler);
     }, [undo, redo]);
 
-    /* ── Scale per slot (sx, sy for free / proportional) ── */
+    /* ── Scale + translate offset per slot (与草图调整一致) ── */
     const [slotScales, setSlotScales] = useState<Map<string, { sx: number; sy: number }>>(
       new Map(),
     );
+    const [slotOffsets, setSlotOffsets] = useState<Map<string, { dx: number; dy: number }>>(
+      new Map(),
+    );
+
+    /* 把 transform 持续通过 callback 透出给父组件, 用于 PSD 导出兜住 transform */
+    useEffect(() => {
+      onSlotTransformsChange?.(slotScales, slotOffsets);
+    }, [slotScales, slotOffsets, onSlotTransformsChange]);
     const [resizingSlots, setResizingSlots] = useState<Set<string>>(new Set());
     const resizeStartRef = useRef<{
       startX: number;
@@ -257,10 +293,10 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
               newMap.set(emptyNormal[nIdx++], idx);
             }
           }
-          pushHistory(newMap);
+          pushHistory({ assignments: newMap, scales: slotScales, offsets: slotOffsets });
         },
       }),
-      [layout, slotAssignments, refineItemTypes, pushHistory],
+      [layout, slotAssignments, slotScales, slotOffsets, refineItemTypes, pushHistory],
     );
 
     /* ── Drag handlers ── */
@@ -301,9 +337,29 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
           next.delete(srcSlot);
           next.set(targetSlot, srcIdx);
         }
-        pushHistory(next);
+
+        // scales / offsets 是按 slot name 存的, 但用户感知它们应该"跟着图标走"
+        // 拖到空槽 → 把 src 的 transform 搬过去, src 清空
+        // 互换两槽 → 同步交换 transform
+        const swapInMap = <V,>(m: Map<string, V>): Map<string, V> => {
+          const out = new Map(m);
+          const a = m.get(srcSlot);
+          const b = m.get(targetSlot);
+          if (srcIdx !== undefined && tgtIdx !== undefined) {
+            if (a !== undefined) out.set(targetSlot, a); else out.delete(targetSlot);
+            if (b !== undefined) out.set(srcSlot, b); else out.delete(srcSlot);
+          } else if (srcIdx !== undefined) {
+            if (a !== undefined) out.set(targetSlot, a); else out.delete(targetSlot);
+            out.delete(srcSlot);
+          }
+          return out;
+        };
+        const nextScales = swapInMap(slotScales);
+        const nextOffsets = swapInMap(slotOffsets);
+
+        pushHistory({ assignments: next, scales: nextScales, offsets: nextOffsets });
       },
-      [slotAssignments, pushHistory],
+      [slotAssignments, slotScales, slotOffsets, pushHistory],
     );
 
     /* ── Slot click handlers ── */
@@ -350,13 +406,20 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
     const deleteSelected = useCallback(() => {
       if (selectedSlots.size === 0) return;
       const next = new Map(slotAssignments);
-      selectedSlots.forEach((s) => next.delete(s));
+      const nextScales = new Map(slotScales);
+      const nextOffsets = new Map(slotOffsets);
+      selectedSlots.forEach((s) => {
+        next.delete(s);
+        nextScales.delete(s);
+        nextOffsets.delete(s);
+      });
       setSelectedSlots(new Set());
-      pushHistory(next);
-    }, [selectedSlots, slotAssignments, pushHistory]);
+      pushHistory({ assignments: next, scales: nextScales, offsets: nextOffsets });
+    }, [selectedSlots, slotAssignments, slotScales, slotOffsets, pushHistory]);
 
     /* ── Resize handlers (Shift = proportional, free otherwise) ── */
     const preResizeScalesRef = useRef<Map<string, { sx: number; sy: number }>>(new Map());
+    const preResizeOffsetsRef = useRef<Map<string, { dx: number; dy: number }>>(new Map());
 
     const handleResizeMouseDown = useCallback(
       (e: React.MouseEvent, slotName: string) => {
@@ -404,20 +467,53 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
     );
 
     const confirmResize = useCallback(() => {
+      // 只在 transform 真的变了的时候压历史栈, 避免空确认产生无意义记录
+      let changed = false;
+      preResizeScalesRef.current.forEach((origSc, s) => {
+        const cur = slotScales.get(s) ?? { sx: 1, sy: 1 };
+        if (cur.sx !== origSc.sx || cur.sy !== origSc.sy) changed = true;
+      });
+      if (!changed) {
+        preResizeOffsetsRef.current.forEach((origOff, s) => {
+          const cur = slotOffsets.get(s) ?? { dx: 0, dy: 0 };
+          if (cur.dx !== origOff.dx || cur.dy !== origOff.dy) changed = true;
+        });
+      }
+      if (changed) {
+        pushHistory({
+          assignments: slotAssignments,
+          scales: slotScales,
+          offsets: slotOffsets,
+        });
+      }
       preResizeScalesRef.current = new Map();
+      preResizeOffsetsRef.current = new Map();
       setResizingSlots(new Set());
-    }, []);
+    }, [slotAssignments, slotScales, slotOffsets, pushHistory]);
 
     const cancelResize = useCallback(() => {
+      // 先把 snapshot 抓到本地变量, 再清空 ref. 否则 setState 更新器是惰性执行,
+      // 等它跑的时候 ref 已经被下面那行清空, forEach 遍历空 Map → 啥都没还原.
+      const scaleSnap = preResizeScalesRef.current;
+      const offsetSnap = preResizeOffsetsRef.current;
+      preResizeScalesRef.current = new Map();
+      preResizeOffsetsRef.current = new Map();
       setSlotScales((prev) => {
         const next = new Map(prev);
-        preResizeScalesRef.current.forEach((origSc, s) => {
+        scaleSnap.forEach((origSc, s) => {
           if (origSc.sx === 1 && origSc.sy === 1) next.delete(s);
           else next.set(s, origSc);
         });
         return next;
       });
-      preResizeScalesRef.current = new Map();
+      setSlotOffsets((prev) => {
+        const next = new Map(prev);
+        offsetSnap.forEach((origOff, s) => {
+          if (origOff.dx === 0 && origOff.dy === 0) next.delete(s);
+          else next.set(s, origOff);
+        });
+        return next;
+      });
       setResizingSlots(new Set());
     }, []);
 
@@ -447,6 +543,51 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
     );
 
     const [exportingPng, setExportingPng] = useState(false);
+
+    /**
+     * 在 canvas 上模拟 CSS 渲染:
+     *   <img class="absolute inset-0 h-full w-full object-contain"
+     *        style="transform: translate(dx%, dy%) scale(sx, sy)">
+     * 1. object-contain: icon 按宽高比 fit 到 slot 矩形
+     * 2. transform: translate 用 icon 自身宽高的百分比, scale 默认中心原点
+     * 3. clip = true 时, 在 slot 矩形外的部分被裁掉 (相当于 overflow:hidden)
+     */
+    const drawIconWithTransform = (
+      ctx: CanvasRenderingContext2D,
+      icon: HTMLImageElement,
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      sc: { sx: number; sy: number },
+      off: { dx: number; dy: number },
+      clip: boolean,
+    ) => {
+      const iw = icon.naturalWidth || w;
+      const ih = icon.naturalHeight || h;
+      const slotRatio = w / h;
+      const iconRatio = iw / ih;
+      let fitW: number, fitH: number;
+      if (iconRatio > slotRatio) {
+        fitW = w;
+        fitH = w / iconRatio;
+      } else {
+        fitH = h;
+        fitW = h * iconRatio;
+      }
+      ctx.save();
+      if (clip) {
+        ctx.beginPath();
+        ctx.rect(x, y, w, h);
+        ctx.clip();
+      }
+      const cx = x + w / 2 + (off.dx / 100) * fitW;
+      const cy = y + h / 2 + (off.dy / 100) * fitH;
+      ctx.translate(cx, cy);
+      ctx.scale(sc.sx, sc.sy);
+      ctx.drawImage(icon, -fitW / 2, -fitH / 2, fitW, fitH);
+      ctx.restore();
+    };
 
     const handleExportPng = useCallback(async () => {
       if (!layout || exportingPng) return;
@@ -505,15 +646,10 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
               const iconUrl = getIconForSlot(es.slotName);
               if (!iconUrl) continue;
               const sc = slotScales.get(es.slotName) ?? { sx: 1, sy: 1 };
+              const off = slotOffsets.get(es.slotName) ?? { dx: 0, dy: 0 };
               try {
                 const icon = await loadImg(iconUrl);
-                ctx.drawImage(
-                  icon,
-                  es.x + ((1 - sc.sx) * es.w) / 2,
-                  es.y + ((1 - sc.sy) * es.h) / 2,
-                  es.w * sc.sx,
-                  es.h * sc.sy,
-                );
+                drawIconWithTransform(ctx, icon, es.x, es.y, es.w, es.h, sc, off, true);
               } catch { /* skip */ }
             }
           }
@@ -529,15 +665,10 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
           const assignedIdx = slotAssignments.get(slot.name);
           if (assignedIdx === undefined || assignedIdx >= refineItems.length) continue;
           const sc = slotScales.get(slot.name) ?? { sx: 1, sy: 1 };
+          const off = slotOffsets.get(slot.name) ?? { dx: 0, dy: 0 };
           try {
             const icon = await loadImg(refineItems[assignedIdx].cutout);
-            ctx.drawImage(
-              icon,
-              mbOffsetX + slot.x + ((1 - sc.sx) * slot.w) / 2,
-              slot.y + ((1 - sc.sy) * slot.h) / 2,
-              slot.w * sc.sx,
-              slot.h * sc.sy,
-            );
+            drawIconWithTransform(ctx, icon, mbOffsetX + slot.x, slot.y, slot.w, slot.h, sc, off, true);
           } catch { /* skip */ }
         }
 
@@ -553,7 +684,7 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
       } finally {
         setExportingPng(false);
       }
-    }, [layout, exportingPng, slotAssignments, slotScales, refineItems, getIconForSlot]);
+    }, [layout, exportingPng, slotAssignments, slotScales, slotOffsets, refineItems, getIconForSlot]);
 
     if (loading) {
       return (
@@ -650,21 +781,27 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                         const iconUrl = getIconForSlot(es.slotName);
                         if (!iconUrl) return null;
                         const sc = slotScales.get(es.slotName) ?? { sx: 1, sy: 1 };
+                        const off = slotOffsets.get(es.slotName) ?? { dx: 0, dy: 0 };
                         return (
-                          <img
+                          <div
                             key={`${es.slotName}-${i}`}
-                            src={iconUrl}
-                            alt={es.slotName}
-                            className="pointer-events-none absolute object-contain"
-                            draggable={false}
+                            className="pointer-events-none absolute overflow-hidden"
                             style={{
                               zIndex: layerIdx * 3 + 3,
-                              left: es.x * scale + ((1 - sc.sx) * es.w * scale) / 2,
-                              top: es.y * scale + ((1 - sc.sy) * es.h * scale) / 2,
-                              width: es.w * scale * sc.sx,
-                              height: es.h * scale * sc.sy,
+                              left: es.x * scale,
+                              top: es.y * scale,
+                              width: es.w * scale,
+                              height: es.h * scale,
                             }}
-                          />
+                          >
+                            <img
+                              src={iconUrl}
+                              alt={es.slotName}
+                              className="absolute inset-0 h-full w-full object-contain"
+                              draggable={false}
+                              style={{ transform: `translate(${off.dx}%, ${off.dy}%) scale(${sc.sx}, ${sc.sy})` }}
+                            />
+                          </div>
                         );
                       })}
                     </Fragment>
@@ -691,6 +828,8 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                   const isSelected = selectedSlots.has(slot.name);
                   const isResizing = resizingSlots.has(slot.name);
                   const sc = slotScales.get(slot.name) ?? { sx: 1, sy: 1 };
+                  const off = slotOffsets.get(slot.name) ?? { dx: 0, dy: 0 };
+                  const iconTransform = `translate(${off.dx}%, ${off.dy}%) scale(${sc.sx}, ${sc.sy})`;
 
                   return (
                     <div
@@ -699,7 +838,7 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                         isDragTarget
                           ? "ring-1 ring-blue-400 ring-offset-1"
                           : ""
-                      } ${isSelected && hasIcon && !isResizing ? "border border-blue-400" : ""}`}
+                      } ${isSelected && hasIcon && !isResizing ? "border border-blue-400" : ""} ${isResizing && hasIcon ? "cursor-move" : ""}`}
                       style={{
                         left: slot.x * scale,
                         top: slot.y * scale,
@@ -715,37 +854,71 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                       onDragOver={(e) => handleDragOver(e, slot.name)}
                       onDragLeave={handleDragLeave}
                       onDrop={() => handleDrop(slot.name)}
+                      onMouseDown={(e) => {
+                        if (!isResizing || !hasIcon) return;
+                        if ((e.target as HTMLElement).dataset.resizeHandle) return;
+                        e.stopPropagation();
+                        e.preventDefault();
+                        const startX = e.clientX, startY = e.clientY;
+                        const cw = (e.currentTarget as HTMLElement).offsetWidth;
+                        const ch = (e.currentTarget as HTMLElement).offsetHeight;
+                        const snapOff = new Map<string, { dx: number; dy: number }>();
+                        resizingSlots.forEach((s) => {
+                          snapOff.set(s, slotOffsets.get(s) ?? { dx: 0, dy: 0 });
+                        });
+                        const clampOff = (v: number) => Math.max(-40, Math.min(40, v));
+                        const onMove = (ev: MouseEvent) => {
+                          const pxDx = ev.clientX - startX;
+                          const pxDy = ev.clientY - startY;
+                          const pctDx = cw > 0 ? (pxDx / cw) * 100 : 0;
+                          const pctDy = ch > 0 ? (pxDy / ch) * 100 : 0;
+                          setSlotOffsets((p) => {
+                            const next = new Map(p);
+                            snapOff.forEach((base, s) => {
+                              next.set(s, { dx: clampOff(base.dx + pctDx), dy: clampOff(base.dy + pctDy) });
+                            });
+                            return next;
+                          });
+                        };
+                        const onUp = () => {
+                          window.removeEventListener("mousemove", onMove);
+                          window.removeEventListener("mouseup", onUp);
+                        };
+                        window.addEventListener("mousemove", onMove);
+                        window.addEventListener("mouseup", onUp);
+                      }}
                       title={slot.name}
                     >
+                      {/* icon clip layer: 只裁图标本体, 不影响虚线/圆点/勾对勾 */}
                       {hasIcon && (
-                        <img
-                          src={refineItems[assignedIdx].cutout}
-                          alt={slot.name}
-                          className="absolute object-contain"
-                          draggable={false}
-                          style={{
-                            left: ((1 - sc.sx) * slot.w * scale) / 2,
-                            top: ((1 - sc.sy) * slot.h * scale) / 2,
-                            width: slot.w * scale * sc.sx,
-                            height: slot.h * scale * sc.sy,
-                          }}
-                        />
+                        <div className="absolute inset-0 overflow-hidden rounded-md">
+                          <img
+                            src={refineItems[assignedIdx].cutout}
+                            alt={slot.name}
+                            className="absolute inset-0 h-full w-full object-contain pointer-events-none"
+                            draggable={false}
+                            style={{ transform: iconTransform }}
+                          />
+                        </div>
                       )}
                       {isResizing && hasIcon && (
                         <>
-                          <div className="absolute inset-0 rounded-md border border-dashed border-blue-400 pointer-events-none" />
+                          <div
+                            className="absolute inset-0 z-20 rounded border-2 border-dashed border-blue-400 pointer-events-none"
+                            style={{ transform: iconTransform }}
+                          />
                           <div
                             data-resize-handle="1"
-                            className="absolute bottom-0 right-0 z-10 h-3 w-3 translate-x-1/2 translate-y-1/2 cursor-nwse-resize rounded-full bg-blue-500 shadow ring-2 ring-white"
+                            className="absolute bottom-0 right-0 z-30 h-3 w-3 translate-x-1/2 translate-y-1/2 cursor-nwse-resize rounded-full bg-blue-500 shadow ring-2 ring-white"
                             onMouseDown={(e) => handleResizeMouseDown(e, slot.name)}
                           />
-                          <div className="absolute -top-5 left-0 z-10 rounded bg-black/70 px-1.5 py-0.5 text-[9px] text-white">
+                          <div className="absolute -top-5 left-0 z-30 rounded bg-black/70 px-1.5 py-0.5 text-[9px] text-white">
                             {Math.round(sc.sx * 100)}%{sc.sx !== sc.sy ? ` × ${Math.round(sc.sy * 100)}%` : ""}
                           </div>
                         </>
                       )}
                       {isSelected && hasIcon && (
-                        <span className="absolute right-0.5 top-0.5 flex h-3 w-3 items-center justify-center rounded-sm bg-blue-500">
+                        <span className="absolute right-0.5 top-0.5 z-30 flex h-3 w-3 items-center justify-center rounded-sm bg-blue-500">
                           <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
                         </span>
                       )}
@@ -758,7 +931,7 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
             {/* Resize toolbar */}
             {resizingSlots.size > 0 && (
               <div className="mt-2 flex items-center justify-end gap-2 px-1">
-                <span className="mr-auto text-[10px] text-slate-400">拖拽角点调整 · Shift 等比</span>
+                <span className="mr-auto text-[10px] text-slate-400">拖动图标平移 · 拖拽角点缩放 · Shift 等比</span>
                 <button type="button" className="rounded-md bg-slate-400/60 px-3 py-1 text-[11px] font-medium text-white/80 transition hover:bg-slate-400/80"
                   onClick={cancelResize}>
                   取消
@@ -847,19 +1020,23 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                 onClick={() => {
                   const targets = new Set<string>();
                   const snapBefore = new Map<string, { sx: number; sy: number }>();
+                  const snapOffBefore = new Map<string, { dx: number; dy: number }>();
                   if (selectedSlots.has(ctxMenu.slotName) && selectedSlots.size > 0) {
                     selectedSlots.forEach((s) => {
                       if (slotAssignments.has(s)) {
                         targets.add(s);
                         snapBefore.set(s, slotScales.get(s) ?? { sx: 1, sy: 1 });
+                        snapOffBefore.set(s, slotOffsets.get(s) ?? { dx: 0, dy: 0 });
                       }
                     });
                   } else {
                     targets.add(ctxMenu.slotName);
                     snapBefore.set(ctxMenu.slotName, slotScales.get(ctxMenu.slotName) ?? { sx: 1, sy: 1 });
+                    snapOffBefore.set(ctxMenu.slotName, slotOffsets.get(ctxMenu.slotName) ?? { dx: 0, dy: 0 });
                     setSelectedSlots(new Set([ctxMenu.slotName]));
                   }
                   preResizeScalesRef.current = snapBefore;
+                  preResizeOffsetsRef.current = snapOffBefore;
                   setResizingSlots(targets);
                   setCtxMenu(null);
                 }}
@@ -879,7 +1056,7 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                   <line x1="21" y1="3" x2="14" y2="10" />
                   <line x1="3" y1="21" x2="10" y2="14" />
                 </svg>
-                调整大小
+                调整
               </button>
               <button
                 type="button"
@@ -918,8 +1095,12 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                 className="flex w-full items-center gap-2.5 px-4 py-2 text-left text-xs text-red-500 transition hover:bg-slate-100 dark:text-red-400 dark:hover:bg-slate-700"
                 onClick={() => {
                   const next = new Map(slotAssignments);
+                  const nextScales = new Map(slotScales);
+                  const nextOffsets = new Map(slotOffsets);
                   next.delete(ctxMenu.slotName);
-                  pushHistory(next);
+                  nextScales.delete(ctxMenu.slotName);
+                  nextOffsets.delete(ctxMenu.slotName);
+                  pushHistory({ assignments: next, scales: nextScales, offsets: nextOffsets });
                   setCtxMenu(null);
                 }}
               >
