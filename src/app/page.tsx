@@ -13,7 +13,10 @@ const MODULES = [
 const DEFAULT_MODULE_IDX = MODULES.findIndex((m) => m.id === "festival");
 
 export default function Home() {
-  const [dark, setDark] = useState(true);
+  // Light mode is the only theme we ship; dark-mode toggle UI was removed.
+  // Keep the state for legacy CSS variables (.dark in globals.css) but default to false
+  // so first-time visitors (no localStorage) get light theme instead of dark.
+  const [dark, setDark] = useState(false);
   const [davinciLoggedIn, setDavinciLoggedIn] = useState(false);
   const [activeIdx, setActiveIdx] = useState(DEFAULT_MODULE_IDX);
   const [hoveringActive, setHoveringActive] = useState(false);
@@ -26,7 +29,7 @@ export default function Home() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     const dm = localStorage.getItem("dark-mode");
-    if (dm === "false") setDark(false);
+    if (dm === "true") setDark(true);
   }, []);
 
   useEffect(() => {
