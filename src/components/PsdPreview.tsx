@@ -889,16 +889,23 @@ const PsdPreview = forwardRef<PsdPreviewHandle, PsdPreviewProps>(
                       }}
                       title={slot.name}
                     >
-                      {/* icon clip layer: 只裁图标本体, 不影响虚线/圆点/勾对勾 */}
+                      {/* icon clip layer: 只裁图标本体, 不影响虚线/圆点/勾对勾.
+                          外层 100% 保留 overflow-hidden 用于裁切 transform 推出 slot 的部分.
+                          内层 inset 6% 直接对应"草图调整"里 p-[6%] 的对称留白 —— 那边外面还套了
+                          一层不对称 inset (1/1/9/9) 用于在"含阴影的麻将块图"上找白区, 而这里 PSD
+                          slot 几何就已经是白色区域本身, 所以只需要复用对称留白这一步.
+                          视觉效果: icon 占白色麻将块约 88%×88%, 与草图调整对齐. */}
                       {hasIcon && (
                         <div className="absolute inset-0 overflow-hidden rounded-md">
-                          <img
-                            src={refineItems[assignedIdx].cutout}
-                            alt={slot.name}
-                            className="absolute inset-0 h-full w-full object-contain pointer-events-none"
-                            draggable={false}
-                            style={{ transform: iconTransform }}
-                          />
+                          <div className="absolute inset-[6%]">
+                            <img
+                              src={refineItems[assignedIdx].cutout}
+                              alt={slot.name}
+                              className="h-full w-full object-contain pointer-events-none"
+                              draggable={false}
+                              style={{ transform: iconTransform }}
+                            />
+                          </div>
                         </div>
                       )}
                       {isResizing && hasIcon && (

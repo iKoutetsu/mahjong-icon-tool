@@ -5,9 +5,9 @@ import { ApiKeySetting } from "@/components/ApiKeySetting";
 import WorkflowPanel from "@/components/WorkflowPanel";
 
 const MODULES = [
-  { id: "special", name: "特殊麻将" },
+  { id: "special", name: "节日主页" },
   { id: "festival", name: "节日麻将" },
-  { id: "theme", name: "主题麻将" },
+  { id: "theme", name: "节日头像" },
 ] as const;
 
 const DEFAULT_MODULE_IDX = MODULES.findIndex((m) => m.id === "festival");
@@ -176,10 +176,21 @@ export default function Home() {
           {MODULES.map((m) => (
             <div key={m.id} style={{ flex: `0 0 ${100 / MODULES.length}%` }}>
               <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
-                <WorkflowPanel moduleId={m.id} moduleName={m.name} davinciLoggedIn={davinciLoggedIn} />
-                                          </div>
-                        </div>
-                      ))}
+                {m.id === "festival" ? (
+                  <WorkflowPanel moduleId={m.id} moduleName={m.name} davinciLoggedIn={davinciLoggedIn} />
+                ) : (
+                  /* 节日主页 (special) / 节日头像 (theme) 是另两条独立链路, 暂未上线.
+                     不渲染 WorkflowPanel 可省掉那两个 panel 的初始化开销和无用 API 调用;
+                     底层 localStorage / IndexedDB 数据不动, 后续接入工作流时历史不会丢. */
+                  <div className="flex min-h-[60vh] items-center justify-center">
+                    <p className="text-lg font-semibold text-ink dark:text-slate-200">
+                      正在施工中...
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
                     </div>
       </main>
     </div>

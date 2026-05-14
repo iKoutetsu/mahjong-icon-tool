@@ -189,6 +189,18 @@ async function imageToRGBATransformed(
   return { data: new Uint8Array(data), width: info.width, height: info.height };
 }
 
+/**
+ * 生成一个 w×h 的全透明 RGBA buffer（所有字节 0 = R/G/B/A 全 0）.
+ * 用于"未填充槽位"——把模板里残留的旧主题图标从智能对象内容里擦掉.
+ * 故意不走 sharp（空槽位用纯零 buffer 比开 sharp pipeline 快好几倍）.
+ */
+function makeTransparentRGBA(
+  w: number,
+  h: number,
+): { data: Uint8Array; width: number; height: number } {
+  return { data: new Uint8Array(w * h * 4), width: w, height: h };
+}
+
 function createIconPSB(
   rgba: { data: Uint8Array; width: number; height: number },
 ): Uint8Array {
@@ -234,6 +246,10 @@ export async function POST(req: NextRequest) {
     }
     // 用 placedLayer.id 反向查找 transform (用于效果图同步)
     const transformByPid = new Map<string, IconTransform>();
+    // 已被"清空"成透明的 linked file id 集合 (一个 lf 可能被多处槽位/效果图共用, 防止重复重写)
+    const clearedLinkedFiles = new Set<string>();
+    // 已被判定为"空槽位"的 placedLayer.id 集合 (供效果图同步阶段擦掉对应 raster 缓存)
+    const clearedPids = new Set<string>();
 
     const board = psd.children?.find((c) => c.name === "麻将块");
     if (!board?.children) {
@@ -267,7 +283,43 @@ export async function POST(req: NextRequest) {
     if (paiHuaGroup?.children) {
       for (const layer of paiHuaGroup.children) {
         const pid = layer.placedLayer?.id;
-        if (!pid || !iconMap.has(layer.name!)) continue;
+        if (!pid) continue;
+        if (!iconMap.has(layer.name!)) {
+          // 用户没在这个槽位放图: 把模板里残留的旧主题图标 (如母亲节) 抹成透明,
+          // 但保留智能对象容器本身, 用户在 PS 里看到的就是空格子.
+          const lf = lfMap.get(pid);
+          if (lf?.data && !clearedLinkedFiles.has(pid)) {
+            try {
+              const orig = readPsd(Buffer.from(lf.data), {
+                skipLayerImageData: true,
+                skipCompositeImageData: true,
+                useImageData: false,
+              });
+              const w = orig.width || layer.placedLayer!.width || 246;
+              const h = orig.height || layer.placedLayer!.height || 301;
+              lf.data = createIconPSB(makeTransparentRGBA(w, h));
+              clearedLinkedFiles.add(pid);
+            } catch (err) {
+              console.warn(`[export-psd] clear empty 牌花 ${layer.name}:`, err);
+            }
+          }
+          // raster 缓存 (PS 之外的看图工具用) 也要抹平, 不然预览仍是旧主题图.
+          const tf = layer.placedLayer!.transform;
+          if (tf && tf.length >= 8) {
+            const b = transformBounds(tf);
+            const tw = b.right - b.left;
+            const th = b.bottom - b.top;
+            if (tw > 0 && th > 0) {
+              layer.left = b.left;
+              layer.top = b.top;
+              layer.right = b.right;
+              layer.bottom = b.bottom;
+              layer.imageData = makeTransparentRGBA(tw, th);
+            }
+          }
+          clearedPids.add(pid);
+          continue;
+        }
         const url = iconMap.get(layer.name!)!;
         const userTf = transformMap.get(layer.name!);
         if (userTf) transformByPid.set(pid, userTf);
@@ -306,7 +358,46 @@ export async function POST(req: NextRequest) {
       for (const layer of goldGroup.children) {
         const pid = layer.placedLayer?.id;
         const goldName = `金麻将${layer.name!}`;
-        if (!pid || !iconMap.has(goldName)) continue;
+        if (!pid) continue;
+        if (!iconMap.has(goldName)) {
+          // 空金麻将槽位: 不能整把覆盖 lf (会把金牌底纹也擦掉),
+          // 只把内层"图层 1"(图标层) 的 imageData 抹成透明, 保留金底纹结构.
+          const lf = lfMap.get(pid);
+          if (lf?.data && !clearedLinkedFiles.has(pid)) {
+            try {
+              const goldInner = readPsd(Buffer.from(lf.data), {
+                skipLayerImageData: false,
+                skipCompositeImageData: false,
+                useImageData: true,
+              });
+              const iconLayer = goldInner.children?.find((c) => c.name === "图层 1");
+              if (iconLayer) {
+                const iW = (iconLayer.right || 0) - (iconLayer.left || 0);
+                const iH = (iconLayer.bottom || 0) - (iconLayer.top || 0);
+                iconLayer.imageData = makeTransparentRGBA(iW || 233, iH || 249);
+                lf.data = new Uint8Array(writePsdBuffer(goldInner));
+                clearedLinkedFiles.add(pid);
+              }
+            } catch (err) {
+              console.warn(`[export-psd] clear empty 金麻将 ${layer.name}:`, err);
+            }
+          }
+          const tf = layer.placedLayer!.transform;
+          if (tf && tf.length >= 8) {
+            const b = transformBounds(tf);
+            const tw = b.right - b.left;
+            const th = b.bottom - b.top;
+            if (tw > 0 && th > 0) {
+              layer.left = b.left;
+              layer.top = b.top;
+              layer.right = b.right;
+              layer.bottom = b.bottom;
+              layer.imageData = makeTransparentRGBA(tw, th);
+            }
+          }
+          clearedPids.add(pid);
+          continue;
+        }
         const url = iconMap.get(goldName)!;
         const userTf = transformMap.get(goldName);
         if (userTf) transformByPid.set(pid, userTf);
@@ -355,13 +446,14 @@ export async function POST(req: NextRequest) {
 
     /* ── Sync 效果图 artboard imageData ── */
     const effectBoard = psd.children?.find((c) => c.name === "效果图");
-    if (effectBoard?.children && updatedIcons.size > 0) {
+    if (effectBoard?.children && (updatedIcons.size > 0 || clearedPids.size > 0)) {
       const walkAndSync = async (layers: Layer[]) => {
         for (const layer of layers) {
-          if (layer.placedLayer?.id && updatedIcons.has(layer.placedLayer.id)) {
-            const imgBuf = updatedIcons.get(layer.placedLayer.id)!;
-            const userTf = transformByPid.get(layer.placedLayer.id);
-            const tf = layer.placedLayer.transform;
+          const pid = layer.placedLayer?.id;
+          if (pid && updatedIcons.has(pid)) {
+            const imgBuf = updatedIcons.get(pid)!;
+            const userTf = transformByPid.get(pid);
+            const tf = layer.placedLayer!.transform;
             if (tf && tf.length >= 8) {
               const b = transformBounds(tf);
               const tw = b.right - b.left;
@@ -374,6 +466,22 @@ export async function POST(req: NextRequest) {
                   layer.bottom = b.bottom;
                   layer.imageData = await imageToRGBATransformed(imgBuf, tw, th, 0.85, userTf);
                 } catch { /* skip */ }
+              }
+            }
+          } else if (pid && clearedPids.has(pid)) {
+            // 效果图里如果共享了被清空的智能对象 id, 同步把这层的 raster 缓存也抹平,
+            // 否则虽然智能对象内容已经透明, 但 PS 之外的看图工具仍会渲染旧缓存.
+            const tf = layer.placedLayer!.transform;
+            if (tf && tf.length >= 8) {
+              const b = transformBounds(tf);
+              const tw = b.right - b.left;
+              const th = b.bottom - b.top;
+              if (tw > 0 && th > 0) {
+                layer.left = b.left;
+                layer.top = b.top;
+                layer.right = b.right;
+                layer.bottom = b.bottom;
+                layer.imageData = makeTransparentRGBA(tw, th);
               }
             }
           }
