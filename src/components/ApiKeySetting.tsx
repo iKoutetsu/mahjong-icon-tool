@@ -284,6 +284,8 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
         </div>
         <button
           type="button"
+          data-skin-btn="primary-hero"
+          data-skin-state={verifying ? "loading" : (!davinciValue.trim() || !openaiValue.trim()) ? "disabled" : "default"}
           onClick={save}
           disabled={!davinciValue.trim() || !openaiValue.trim() || verifying}
           className="w-full rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-blue-700 disabled:opacity-40"
@@ -537,6 +539,8 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
 
             <button
               type="button"
+              data-skin-btn="primary-hero"
+              data-skin-state={verifying ? "loading" : !bothFilled ? "disabled" : "default"}
               onClick={save}
               disabled={!bothFilled || verifying}
               className="w-full rounded-lg bg-blue-600 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-40"

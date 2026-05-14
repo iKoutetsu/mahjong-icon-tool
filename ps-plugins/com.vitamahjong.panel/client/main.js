@@ -12,7 +12,7 @@ var inputOrigin = document.getElementById("input-origin");
 var btnSettingsSave = document.getElementById("btn-settings-save");
 var btnSettingsCancel = document.getElementById("btn-settings-cancel");
 
-var DEFAULT_ORIGIN = "http://localhost:3737";
+var DEFAULT_ORIGIN = "http://localhost:3000";
 var STORAGE_KEY = "vita-mahjong-web-origin";
 
 function getWebOrigin() {

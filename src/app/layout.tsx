@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Baloo_2, Nunito } from "next/font/google";
 import "./globals.css";
+import "./skin.css";
 
 const display = Baloo_2({
   variable: "--font-display",
