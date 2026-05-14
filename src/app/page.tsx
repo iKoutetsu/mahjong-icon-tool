@@ -5,15 +5,18 @@ import { ApiKeySetting } from "@/components/ApiKeySetting";
 import WorkflowPanel from "@/components/WorkflowPanel";
 
 const MODULES = [
-  { id: "special", name: "特殊麻将" },
+  { id: "special", name: "节日主页" },
   { id: "festival", name: "节日麻将" },
-  { id: "theme", name: "主题麻将" },
+  { id: "theme", name: "节日头像" },
 ] as const;
 
 const DEFAULT_MODULE_IDX = MODULES.findIndex((m) => m.id === "festival");
 
 export default function Home() {
-  const [dark, setDark] = useState(true);
+  // Light mode is the only theme we ship; dark-mode toggle UI was removed.
+  // Keep the state for legacy CSS variables (.dark in globals.css) but default to false
+  // so first-time visitors (no localStorage) get light theme instead of dark.
+  const [dark, setDark] = useState(false);
   const [davinciLoggedIn, setDavinciLoggedIn] = useState(false);
   const [activeIdx, setActiveIdx] = useState(DEFAULT_MODULE_IDX);
   const [hoveringActive, setHoveringActive] = useState(false);
@@ -26,7 +29,7 @@ export default function Home() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     const dm = localStorage.getItem("dark-mode");
-    if (dm === "false") setDark(false);
+    if (dm === "true") setDark(true);
   }, []);
 
   useEffect(() => {
@@ -72,7 +75,7 @@ export default function Home() {
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col bg-[radial-gradient(circle_at_top,_rgba(96,165,250,0.10),_transparent_32%),linear-gradient(180deg,_#f0f4f8_0%,_#e8edf4_100%)] dark:bg-[radial-gradient(circle_at_top,_rgba(30,58,138,0.3),_transparent_32%),linear-gradient(180deg,_#0f172a_0%,_#1e293b_100%)]">
+    <div className="flex h-screen flex-col bg-[radial-gradient(circle_at_top,_rgba(96,165,250,0.10),_transparent_32%),linear-gradient(180deg,_#f0f4f8_0%,_#e8edf4_100%)] dark:bg-[radial-gradient(circle_at_top,_rgba(30,58,138,0.3),_transparent_32%),linear-gradient(180deg,_#0f172a_0%,_#1e293b_100%)]">
 
       {/* ── Top Navigation Bar ── */}
       <header
@@ -142,7 +145,7 @@ export default function Home() {
                         : "text-[#f2d8a4]/85 hover:text-[#fff2cb]"
                     }`}
                   >
-                    <span className="translate-y-[1px]">{m.name}</span>
+                    <span className="-translate-y-[1px]">{m.name}</span>
                   </button>
                 ))}
               </div>
@@ -155,9 +158,11 @@ export default function Home() {
         </div>
       </header>
 
-      {/* ── Main Content — horizontal slide carousel ── */}
+      {/* ── Main Content — horizontal slide carousel ──
+          - 让 <main> 自身成为滚动容器: 横向 hidden 防止木轮播溢出, 纵向 auto 让内容超长时滚动
+          - 整页 (html/body) 不再滚动, 因此木色滚动条只出现在 header 下方, 不再压到顶栏木块 */}
       <main
-        className="relative z-0 flex-1 overflow-hidden bg-cover bg-center bg-no-repeat bg-fixed"
+        className="relative z-0 flex-1 overflow-y-auto overflow-x-hidden bg-cover bg-center bg-no-repeat bg-fixed"
         style={{ backgroundImage: "url('/bg.jpg')" }}
       >
         <div
@@ -171,10 +176,21 @@ export default function Home() {
           {MODULES.map((m) => (
             <div key={m.id} style={{ flex: `0 0 ${100 / MODULES.length}%` }}>
               <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
-                <WorkflowPanel moduleId={m.id} moduleName={m.name} davinciLoggedIn={davinciLoggedIn} />
-                                          </div>
-                        </div>
-                      ))}
+                {m.id === "festival" ? (
+                  <WorkflowPanel moduleId={m.id} moduleName={m.name} davinciLoggedIn={davinciLoggedIn} />
+                ) : (
+                  /* 节日主页 (special) / 节日头像 (theme) 是另两条独立链路, 暂未上线.
+                     不渲染 WorkflowPanel 可省掉那两个 panel 的初始化开销和无用 API 调用;
+                     底层 localStorage / IndexedDB 数据不动, 后续接入工作流时历史不会丢. */
+                  <div className="flex min-h-[60vh] items-center justify-center">
+                    <p className="text-lg font-semibold text-ink dark:text-slate-200">
+                      正在施工中...
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
                     </div>
       </main>
     </div>

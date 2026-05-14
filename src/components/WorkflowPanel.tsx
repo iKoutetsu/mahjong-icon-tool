@@ -267,6 +267,8 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
   const [resourceTheme, setResourceTheme] = useState("");
   const [sec5Open, setSec5Open] = useState(true);
   const psdSlotAssignments = useRef<Map<string, number>>(new Map());
+  const psdSlotScales = useRef<Map<string, { sx: number; sy: number }>>(new Map());
+  const psdSlotOffsets = useRef<Map<string, { dx: number; dy: number }>>(new Map());
   const psdPreviewRef = useRef<PsdPreviewHandle>(null);
   const [refineItemsCollapsed, setRefineItemsCollapsed] = useState(true);
   const prevRefineCountRef = useRef(0);
@@ -1084,10 +1086,13 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
         if (e.key === "Escape") { e.preventDefault(); setDraftResizing(false); popDraftUndo(); return; }
         if (e.key === "Enter") { e.preventDefault(); setDraftResizing(false); return; }
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === "z" && !e.shiftKey) {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      // 按住 Shift 时 e.key 会变大写, 必须 toLowerCase 才能正确触发 Ctrl+Shift+Z
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) {
         if (draftUndoStack.current.length > 0) { e.preventDefault(); popDraftUndo(); }
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key === "z" && e.shiftKey) {
+      } else if ((key === "z" && e.shiftKey) || (key === "y" && !e.shiftKey)) {
         if (draftRedoStack.current.length > 0) { e.preventDefault(); popDraftRedo(); }
       }
     };
@@ -1203,6 +1208,11 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                     onChange={(e) => setTheme(e.target.value)}
                     placeholder="例如：圣诞节、春节、海洋、咖啡店"
                     className="h-12 w-full rounded-xl border border-blue-100 bg-white px-4 text-sm text-slate-900 shadow-sm placeholder:text-slate-400"
+                    autoComplete="off"
+                    spellCheck={false}
+                    data-1p-ignore="true"
+                    data-lpignore="true"
+                    data-form-type="other"
                   />
                 </div>
 
@@ -1301,21 +1311,18 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                 </div>
               )}
 
-              {/* Elements & Prompt (collapsed by default) */}
+              {/* 本次提示词 (collapsed by default) — 仅展示本次生成的元素标签,
+                  隐藏后端拼装出的完整 prompt 文本 (避免占据大量纵向空间). */}
               {active && (
                 <details className="rounded-2xl border border-slate-200 bg-slate-50/80 dark:border-slate-600 dark:bg-slate-700/50">
                   <summary className="cursor-pointer px-4 py-3 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    本次元素（{active.elements.length}）& 提示词
+                    本次提示词
                   </summary>
                   <div className="space-y-3 px-4 pb-4">
                     <div className="flex flex-wrap gap-1.5">
                       {active.elements.map((el) => (
                         <span key={el} className="rounded-md border border-blue-100 bg-white px-2 py-0.5 text-xs text-slate-700 dark:border-slate-500 dark:bg-slate-600 dark:text-slate-200">{el}</span>
                       ))}
-                    </div>
-                    <div>
-                      <p className="mb-1 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">提示词</p>
-                      <p className="rounded-xl border border-slate-200 bg-white p-3 text-xs leading-6 text-slate-600 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-300">{active.prompt}</p>
                     </div>
                   </div>
                 </details>
@@ -1356,7 +1363,6 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                               className={`relative overflow-hidden rounded-lg border-2 transition ${isOn ? "border-blue-500" : "border-transparent hover:border-blue-200"}`}>
                               <div className="relative aspect-square bg-slate-100 dark:bg-slate-700">
                                 <img src={thumb} alt={item.theme} className="h-full w-full object-cover" loading="lazy" />
-                                {isOn && <div className="absolute inset-0 bg-blue-500/20" />}
                                 {cnt > 1 && <span className="absolute left-0.5 top-0.5 rounded bg-black/60 px-1 py-px text-[9px] text-white">{cnt}张</span>}
                               </div>
                               <p className="truncate bg-white px-1 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">{item.theme}</p>
@@ -1384,8 +1390,8 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
             </div>
 
             {/* Right - Preview */}
-            <div className={`flex flex-col sticky top-6 ${active ? "self-start" : ""}`}>
-              <div data-skin-zone="preview-frame" className="flex flex-1 flex-col rounded-2xl border border-slate-200 bg-gradient-to-b from-white to-blue-50/40 p-4 shadow-inner shadow-blue-50">
+            <div className="flex flex-col sticky top-6 self-start">
+              <div data-skin-zone="preview-frame" className="flex flex-col rounded-2xl border border-slate-200 bg-gradient-to-b from-white to-blue-50/40 p-4 shadow-inner shadow-blue-50">
                 {active ? (
                   <div data-skin-zone="result-card" className="flex flex-col overflow-hidden rounded-xl border border-dashed border-blue-200 bg-white dark:border-slate-600 dark:bg-slate-800">
                     {/* Tab bar for multi-image: switch between images */}
@@ -1399,7 +1405,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                                 const on = tileChecked[gi];
                                 const displayTile = visibleCutTiles[i] || tile;
                                 return (
-                                  <div key={i} className={`relative overflow-hidden rounded-lg transition cursor-pointer ${on ? "ring-2 ring-blue-400 ring-offset-2 ring-offset-[#1b4840]" : ""}`}
+                                  <div key={i} className="relative overflow-hidden rounded-lg transition cursor-pointer"
                                     onClick={() => toggleTile(i)}
                                     onDoubleClick={() => setLightbox({ idx: i })}
                                     onContextMenu={(e) => {
@@ -1409,8 +1415,14 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                                     }}>
                                     <img src="/mahjong/tile-normal.png" alt="" className="block w-full" draggable={false} />
                                     <div className="absolute left-[1%] right-[9%] top-[1%] bottom-[9%] flex items-center justify-center p-[6%]"><img src={displayTile} alt={`图标${i + 1}`} className="max-h-full max-w-full object-contain" draggable={false} /></div>
+                                    {on && (
+                                      <div className="pointer-events-none absolute inset-0 z-20 rounded-lg" style={{ border: "2px solid #7a9352" }} />
+                                    )}
                                     <div className="absolute bottom-0 right-0 z-10 flex h-[40%] w-[40%] cursor-pointer items-end justify-end p-1" onClick={(e) => { e.stopPropagation(); toggleTile(i); }}>
-                                      <span className={`flex h-5 w-5 items-center justify-center rounded-full text-[10px] font-medium shadow transition ${on ? "bg-blue-500 text-white" : "bg-black/30 text-white/80"}`}>
+                                      <span
+                                        className={`flex h-5 w-5 items-center justify-center rounded-full text-[10px] font-medium shadow transition ${on ? "text-white" : "bg-black/30 text-white/80"}`}
+                                        style={on ? { backgroundColor: "#7fae3f" } : undefined}
+                                      >
                                         {on ? <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg> : i + 1}
                                       </span>
                                     </div>
@@ -1420,7 +1432,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                             </div>
                           </div>
                     ) : (
-                      <div className="flex flex-1 items-center justify-center rounded-lg p-6 text-xs text-white/50" style={{ backgroundColor: "#1b4840" }}>
+                      <div className="flex aspect-[15/8] items-center justify-center rounded-lg p-6 text-xs text-white/50" style={{ backgroundColor: "#1b4840" }}>
                         切图中…
                       </div>
                     )}
@@ -1464,7 +1476,7 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                     )}
                   </div>
                 ) : (
-                  <div data-skin-zone="preview-empty" className="flex flex-1 items-center justify-center rounded-lg overflow-hidden" style={{ backgroundColor: "#1b4840" }}>
+                  <div data-skin-zone="preview-empty" className="flex aspect-[15/8] items-center justify-center rounded-lg overflow-hidden" style={{ backgroundColor: "#1b4840" }}>
                     {/* 占位的"+"图标 与 "输入主题开始生成预览" 文字已烤进 preview-greenbase.png 里，
                          所以这里不再渲染 HTML 占位元素，避免与资产内容重叠 */}
                   </div>
@@ -2182,17 +2194,19 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                     </button>
 
                     {!refineItemsCollapsed && (
-                      <div className="grid grid-cols-6 gap-1.5 sm:grid-cols-8 md:grid-cols-10 lg:grid-cols-12">
+                      <div className="grid grid-cols-6 gap-2 sm:grid-cols-8 md:grid-cols-10 lg:grid-cols-12">
                         {refineItems.map((item, i) => (
                           <button key={i} type="button"
                             onClick={() => setRefineChecked((p) => p.map((v, j) => j === i ? !v : v))}
                             onDoubleClick={(e) => { e.preventDefault(); setRefinePreview(i); }}
                             onContextMenu={(e) => { e.preventDefault(); setRefineCtxMenu({ x: e.clientX, y: e.clientY, idx: i }); }}
-                            className={`relative flex items-center justify-center overflow-hidden rounded-lg border aspect-square transition ${refineChecked[i] ? "border-blue-400 shadow-md" : "border-slate-200 dark:border-slate-600"}`}>
-                            <img src={item.cutout} alt={`细化${i + 1}`} className="max-h-full max-w-full object-contain" />
+                            className={`relative flex items-center justify-center rounded-lg border aspect-square transition ${refineChecked[i] ? "border-blue-400 shadow-md" : "border-slate-200 dark:border-slate-600"}`}>
+                            <span className="absolute inset-0 overflow-hidden rounded-lg flex items-center justify-center">
+                              <img src={item.cutout} alt={`细化${i + 1}`} className="max-h-full max-w-full object-contain" />
+                            </span>
                             {refineChecked[i] && (
-                              <span className="absolute right-0.5 top-0.5 flex h-3 w-3 items-center justify-center rounded-sm bg-blue-500">
-                                <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                              <span className="absolute -right-1 -top-1 z-10 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-500">
+                                <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
                               </span>
                             )}
                           </button>
@@ -2240,16 +2254,34 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
               refineItems={refineItems}
               refineItemTypes={refineItemTypes}
               onSlotAssignmentChange={(m) => { psdSlotAssignments.current = m; }}
+              onSlotTransformsChange={(s, o) => { psdSlotScales.current = s; psdSlotOffsets.current = o; }}
               exportDisabled={refineItems.length === 0}
               onExportPsd={async () => {
                 if (refineItems.length === 0) return;
                 const slotMap = psdSlotAssignments.current;
-                let allIcons: { url: string; layerName: string }[];
+                const scaleMap = psdSlotScales.current;
+                const offsetMap = psdSlotOffsets.current;
+                const buildTransform = (slotName: string) => {
+                  const sc = scaleMap.get(slotName);
+                  const off = offsetMap.get(slotName);
+                  if (!sc && !off) return undefined;
+                  const sx = sc?.sx ?? 1;
+                  const sy = sc?.sy ?? 1;
+                  const dx = off?.dx ?? 0;
+                  const dy = off?.dy ?? 0;
+                  if (sx === 1 && sy === 1 && dx === 0 && dy === 0) return undefined;
+                  return { sx, sy, dx, dy };
+                };
+                let allIcons: { url: string; layerName: string; transform?: { sx: number; sy: number; dx: number; dy: number } }[];
                 if (slotMap.size > 0) {
                   allIcons = [];
                   slotMap.forEach((refIdx, slotName) => {
                     if (refIdx < refineItems.length) {
-                      allIcons.push({ url: refineItems[refIdx].cutout, layerName: slotName });
+                      allIcons.push({
+                        url: refineItems[refIdx].cutout,
+                        layerName: slotName,
+                        transform: buildTransform(slotName),
+                      });
                     }
                   });
                 } else {
@@ -2257,9 +2289,10 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                   let goldSeq = 0;
                   allIcons = refineItems.map((item, idx) => {
                     const isGold = refineItemTypes[idx] === "gold";
-                    if (isGold) { goldSeq++; return { url: item.cutout, layerName: `金麻将${String(goldSeq).padStart(2, "0")}` }; }
+                    if (isGold) { goldSeq++; const layerName = `金麻将${String(goldSeq).padStart(2, "0")}`; return { url: item.cutout, layerName, transform: buildTransform(layerName) }; }
                     normalSeq++;
-                    return { url: item.cutout, layerName: String(normalSeq).padStart(2, "0") };
+                    const layerName = String(normalSeq).padStart(2, "0");
+                    return { url: item.cutout, layerName, transform: buildTransform(layerName) };
                   });
                 }
                 try {
@@ -2300,6 +2333,11 @@ export default function WorkflowPanel({ moduleId, moduleName, davinciLoggedIn }:
                     onChange={(e) => setResourceTheme(e.target.value)}
                     placeholder="输入主题名"
                     className="w-40 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-ink outline-none transition focus:border-blue-400 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200"
+                    autoComplete="off"
+                    spellCheck={false}
+                    data-1p-ignore="true"
+                    data-lpignore="true"
+                    data-form-type="other"
                   />
                   <span className="text-sm text-slate-400">麻将块</span>
                 </div>

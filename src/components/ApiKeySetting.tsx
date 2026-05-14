@@ -80,6 +80,9 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
   const [verifying, setVerifying] = useState(false);
   const [btnHover, setBtnHover] = useState(false);
   const hasStoredKey = useRef(false);
+  // 是否已经持久化了 Learnings Key（勾"记住 30 天"且仍在有效期内）。
+  // 为 true 时登出会保留 Learnings, 重新登录的表单也只展示 Davinci 那一项。
+  const [learningsSaved, setLearningsSaved] = useState(false);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -90,6 +93,7 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
 
     const bothPresent = !!d.value && !!o.value;
     hasStoredKey.current = bothPresent;
+    setLearningsSaved(!!o.value);
 
     if (d.expired || o.expired) {
       setExpired(true);
@@ -139,16 +143,23 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
     if (typeof window === "undefined") return;
     if (verifying) return;
     const dv = davinciValue.trim();
-    const ov = openaiValue.trim();
+    // Learnings 若已记住, 用户可以不再填; 直接从 localStorage 拉取做校验
+    let ov = openaiValue.trim();
+    if (!ov && learningsSaved) {
+      ov = (localStorage.getItem(OPENAI_KEY)?.trim() || "");
+    }
 
     if (!dv || !ov) {
-      alert("请同时填写 Davinci 和 Learnings 两个 API Key。");
+      alert(learningsSaved
+        ? "请填写 Davinci API Key。"
+        : "请同时填写 Davinci 和 Learnings 两个 API Key。");
       return;
     }
 
     // 第一层：结构校验，错误写入 state 并保留用户输入
     const dErr = validateDavinci(dv);
-    const oErr = validateLearnings(ov);
+    // Learnings 若来自 localStorage (用户没改), 不必再做格式校验, 因为之前登录通过过
+    const oErr = openaiValue.trim() ? validateLearnings(ov) : null;
     setDavinciError(dErr);
     setOpenaiError(oErr);
     if (dErr || oErr) return;
@@ -205,15 +216,32 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
   };
 
   const logout = () => {
-    if (!window.confirm("确定登出？登出后需要重新输入两个 API Key 才能使用。")) return;
+    // 文案与行为按"是否记住 Learnings 30 天"区分:
+    //   - 勾选了记住: 仅清 Davinci, Learnings 在 30 天内仍可复用
+    //   - 未勾选记住: 两个 key 都清掉, 与原行为一致
+    const keepLearnings = rememberLongTerm;
+    const msg = keepLearnings
+      ? "确定登出？登出后需要重新输入 Davinci API Key（Learnings Key 已记住，30 天内无需再填）。"
+      : "确定登出？登出后需要重新输入两个 API Key 才能使用。";
+    if (!window.confirm(msg)) return;
+
     setDavinciValue("");
-    setOpenaiValue("");
     setDavinciError(null);
-    setOpenaiError(null);
     localStorage.removeItem(DAVINCI_KEY);
     localStorage.removeItem(DAVINCI_DATE);
-    localStorage.removeItem(OPENAI_KEY);
-    localStorage.removeItem(OPENAI_EXPIRY);
+
+    if (keepLearnings) {
+      // 重新校验 Learnings 是否仍在有效期; 过期则同步清除
+      const reloaded = loadOpenaiKey();
+      setLearningsSaved(!!reloaded.value);
+    } else {
+      setOpenaiValue("");
+      setOpenaiError(null);
+      localStorage.removeItem(OPENAI_KEY);
+      localStorage.removeItem(OPENAI_EXPIRY);
+      setLearningsSaved(false);
+    }
+
     hasStoredKey.current = false;
     onStatusChange?.(false);
     // 登出后保留弹窗打开状态，此时分支会自动切回登录表单，等用户重新输入
@@ -296,8 +324,8 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
     );
   }
 
-  const isDark = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
-  const bothFilled = davinciValue.trim().length > 0 && openaiValue.trim().length > 0;
+  // 是否可以提交: Davinci 必填; Learnings 已被记住时不需要再填, 没记住才需要填
+  const bothFilled = davinciValue.trim().length > 0 && (learningsSaved || openaiValue.trim().length > 0);
 
   return (
     <div className="relative">
@@ -336,219 +364,247 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
             }}
             aria-hidden
           />
+          {/* 登录弹窗恢复为最初的独立卡片结构:
+              fixed 居中 / w-[22rem] / rounded-2xl / p-5 / shadow-2xl。
+              不再使用 data-skin="draft"，避免主模块木框、伪元素、position、padding 规则误伤。
+              只把 paper-base + paper-texture 作为卡片背景自适应铺满，外轮廓仍保持原始登录框圆角。 */}
           <div
-            className="fixed left-1/2 top-1/2 z-[9999] w-[22rem] -translate-x-1/2 -translate-y-1/2 rounded-2xl p-5 shadow-2xl"
+            className="fixed left-1/2 top-1/2 z-[9999] w-[22rem] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-2xl p-5 shadow-2xl"
             style={{
-              background: isDark ? "#1e293b" : "#ffffff",
-              borderColor: isDark ? "rgba(51,65,85,0.7)" : "rgba(226,232,240,0.5)",
-              borderWidth: 1,
-              borderStyle: "solid",
+              background:
+                "radial-gradient(circle at 14% 96%, rgba(240, 224, 194, 0.34) 0%, rgba(240, 224, 194, 0.18) 20%, rgba(240, 224, 194, 0) 46%), " +
+                "radial-gradient(circle at 86% 96%, rgba(240, 224, 194, 0.34) 0%, rgba(240, 224, 194, 0.18) 20%, rgba(240, 224, 194, 0) 46%), " +
+                "linear-gradient(to bottom, #f0e0c2 0%, #fcf4e6 100%)",
+              border: "1px solid rgba(196, 168, 128, 0.55)",
             }}
           >
-            <div className="mb-4 flex flex-col items-center gap-2">
-              <img src="/logo.png" alt="Vita Mahjong" className="h-12 w-12 rounded-xl object-contain" />
-              <span className="text-base font-semibold tracking-wide" style={{ color: isDark ? "#f1f5f9" : "#1e293b" }}>
-                Vita Mahjong
-              </span>
-            </div>
-
-            {hasStoredKey.current && !expired ? (
-              <div className="flex flex-col items-center gap-3 pt-1 pb-2">
-                <div
-                  className="flex items-center gap-2 text-xs"
-                  style={{ color: isDark ? "#94a3b8" : "#64748b" }}
-                >
-                  <span
-                    className="inline-block h-1.5 w-1.5 rounded-full"
-                    style={{ background: "#22c55e" }}
-                  />
-                  已登录
-                </div>
-                <button
-                  type="button"
-                  onClick={logout}
-                  className="mt-1 w-full rounded-lg py-2 text-sm font-medium transition"
-                  style={{
-                    background: isDark ? "#334155" : "#f1f5f9",
-                    color: isDark ? "#f87171" : "#dc2626",
-                    border: `1px solid ${isDark ? "#475569" : "#e2e8f0"}`,
-                  }}
-                  onMouseEnter={(e) => {
-                    (e.currentTarget as HTMLElement).style.background = isDark ? "#3f1d1d" : "#fef2f2";
-                    (e.currentTarget as HTMLElement).style.borderColor = isDark ? "#7f1d1d" : "#fecaca";
-                  }}
-                  onMouseLeave={(e) => {
-                    (e.currentTarget as HTMLElement).style.background = isDark ? "#334155" : "#f1f5f9";
-                    (e.currentTarget as HTMLElement).style.borderColor = isDark ? "#475569" : "#e2e8f0";
-                  }}
-                >
-                  登出
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOpen(false)}
-                  className="text-xs"
-                  style={{ color: isDark ? "#64748b" : "#94a3b8" }}
-                >
-                  关闭
-                </button>
-              </div>
-            ) : (
-            <>
-
-            {expired && (
-              <div
-                className="mb-3 rounded-lg px-3 py-2 text-center text-xs"
-                style={{
-                  background: isDark ? "rgba(120,53,15,0.3)" : "#fffbeb",
-                  border: `1px solid ${isDark ? "#92400e" : "#fde68a"}`,
-                  color: isDark ? "#fcd34d" : "#b45309",
-                }}
-              >
-                API Key 已过期，请重新输入今天的 Key。
-              </div>
-            )}
-
-            {/* 用一个永远隐藏的 dummy 字段骗浏览器把自动填充填到这里，而不是真实字段 */}
-            <input type="password" name="fake-decoy" tabIndex={-1} aria-hidden="true" autoComplete="off" style={{ display: "none" }} />
-
-            <label className="mb-1.5 block text-xs font-medium" style={{ color: isDark ? "#e2e8f0" : "#334155" }}>
-              Davinci API Key <span style={{ color: isDark ? "#64748b" : "#94a3b8" }}>（每日刷新）</span>
-            </label>
-            <div className="relative">
-              <input
-                type={showDavinci ? "text" : "password"}
-                name="vm-davinci-key"
-                value={davinciValue}
-                onChange={(e) => { setDavinciValue(e.target.value); if (davinciError) setDavinciError(null); }}
-                placeholder="输入 Davinci API Key"
-                className="w-full rounded-lg px-3 py-2 pr-9 text-sm outline-none"
-                style={{
-                  background: isDark ? "#0f172a" : "#ffffff",
-                  color: isDark ? "#f1f5f9" : "#0f172a",
-                  border: `1px solid ${davinciError ? "#ef4444" : isDark ? "#475569" : "#cbd5e1"}`,
-                }}
-                autoFocus
-                {...NO_AUTOFILL_PROPS}
-                {...(davinciError ? { "data-error": "1" } : {})}
-              />
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={() => setShowDavinci((v) => !v)}
-                aria-label={showDavinci ? "隐藏 Key" : "显示 Key"}
-                className="absolute right-2 top-1/2 -translate-y-1/2 flex h-6 w-6 items-center justify-center rounded hover:bg-slate-500/10"
-              >
-                <EyeIcon off={!showDavinci} color={isDark ? "#94a3b8" : "#64748b"} />
-              </button>
-            </div>
-            {davinciError && (
-              <div className="mt-1 text-[11px]" style={{ color: "#ef4444" }}>{davinciError}</div>
-            )}
-
-            <label className="mb-1.5 mt-3 block text-xs font-medium" style={{ color: isDark ? "#e2e8f0" : "#334155" }}>
-              Learnings API Key
-            </label>
-            <div className="relative">
-              <input
-                type={showOpenai ? "text" : "password"}
-                name="vm-learnings-key"
-                value={openaiValue}
-                onChange={(e) => { setOpenaiValue(e.target.value); if (openaiError) setOpenaiError(null); }}
-                placeholder="输入 Learnings API Key"
-                className="w-full rounded-lg px-3 py-2 pr-9 text-sm outline-none"
-                style={{
-                  background: isDark ? "#0f172a" : "#ffffff",
-                  color: isDark ? "#f1f5f9" : "#0f172a",
-                  border: `1px solid ${openaiError ? "#ef4444" : isDark ? "#475569" : "#cbd5e1"}`,
-                }}
-                onKeyDown={(e) => { if (e.key === "Enter" && bothFilled) save(); }}
-                {...NO_AUTOFILL_PROPS}
-                {...(openaiError ? { "data-error": "1" } : {})}
-              />
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={() => setShowOpenai((v) => !v)}
-                aria-label={showOpenai ? "隐藏 Key" : "显示 Key"}
-                className="absolute right-2 top-1/2 -translate-y-1/2 flex h-6 w-6 items-center justify-center rounded hover:bg-slate-500/10"
-              >
-                <EyeIcon off={!showOpenai} color={isDark ? "#94a3b8" : "#64748b"} />
-              </button>
-            </div>
-            {openaiError && (
-              <div className="mt-1 text-[11px]" style={{ color: "#ef4444" }}>{openaiError}</div>
-            )}
-            <div className="mb-3" />
-
-            {/* 记住 30 天选项 + 信息气泡 */}
-            <div
-              className="mb-4 flex items-center gap-2 text-xs"
-              style={{ color: isDark ? "#cbd5e1" : "#475569" }}
-            >
-              <label className="flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={rememberLongTerm}
-                  onChange={(e) => setRememberLongTerm(e.target.checked)}
-                  className="h-3.5 w-3.5 cursor-pointer accent-blue-600"
-                />
-                <span>
-                  记住 Learnings Key <b>30 天</b>
+              <div className="mb-4 flex flex-col items-center gap-2">
+                <img src="/logo.png" alt="Vita Mahjong" className="h-12 w-12 rounded-xl object-contain" />
+                <span className="text-base font-semibold tracking-wide" style={{ color: "#4a2f15" }}>
+                  Vita Mahjong
                 </span>
-              </label>
+              </div>
 
-              <div
-                className="relative"
-                onMouseEnter={() => setTipOpen(true)}
-                onMouseLeave={() => setTipOpen(false)}
-              >
-                <button
-                  type="button"
-                  onClick={() => setTipOpen((v) => !v)}
-                  aria-label="使用说明"
-                  className="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold leading-none transition"
-                  style={{
-                    background: isDark ? "#334155" : "#e2e8f0",
-                    color: isDark ? "#cbd5e1" : "#64748b",
-                  }}
-                  onMouseEnter={(e) => {
-                    (e.currentTarget as HTMLElement).style.background = isDark ? "#475569" : "#cbd5e1";
-                  }}
-                  onMouseLeave={(e) => {
-                    (e.currentTarget as HTMLElement).style.background = isDark ? "#334155" : "#e2e8f0";
-                  }}
-                >
-                  !
-                </button>
-                {tipOpen && (
-                  <div
-                    role="tooltip"
-                    className="absolute right-0 top-6 z-10 w-60 rounded-lg px-3 py-2 text-[11px] leading-relaxed shadow-lg"
+              {hasStoredKey.current && !expired ? (
+                <div className="flex flex-col items-center gap-3 pt-1 pb-2">
+                  {/* 把绿点 absolute 摆在"已登录"文字左侧, 让文字本身保持 horizontal-center,
+                      与下方"登出"/"关闭"按钮的文字垂直对齐. */}
+                  <div className="relative inline-flex items-center justify-center text-xs" style={{ color: "#5a3a1c" }}>
+                    <span
+                      className="absolute inline-block h-1.5 w-1.5 rounded-full"
+                      style={{ background: "#5a8c2a", left: "-12px", top: "50%", transform: "translateY(-50%)" }}
+                    />
+                    已登录
+                  </div>
+                  <button
+                    type="button"
+                    onClick={logout}
+                    className="mt-1 w-full rounded-lg py-2 text-sm font-medium transition"
                     style={{
-                      background: isDark ? "#0f172a" : "#ffffff",
-                      color: isDark ? "#cbd5e1" : "#475569",
-                      border: `1px solid ${isDark ? "#334155" : "#e2e8f0"}`,
+                      background: "rgba(255, 255, 255, 0.52)",
+                      color: "#45641f",
+                      border: "1px solid #45641f",
                     }}
                   >
-                    两个 Key 仅保存在你本地浏览器，不会上传或提交到任何仓库。Davinci Key 每天自动刷新；Learnings Key 勾选记住则 30 天有效，不勾选则仅当天有效。
-                  </div>
-                )}
-              </div>
-            </div>
+                    登出
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOpen(false)}
+                    className="text-xs transition"
+                    style={{ color: "#8a6a3f" }}
+                  >
+                    关闭
+                  </button>
+                </div>
+              ) : (
+              <>
 
-            <button
-              type="button"
-              data-skin-btn="primary-hero"
-              data-skin-state={verifying ? "loading" : !bothFilled ? "disabled" : "default"}
-              onClick={save}
-              disabled={!bothFilled || verifying}
-              className="w-full rounded-lg bg-blue-600 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-40"
-            >
-              {verifying ? "校验中…" : "登录"}
-            </button>
-            </>
-            )}
+              {expired && (
+                <div
+                  className="mb-3 rounded-lg px-3 py-2 text-center text-xs"
+                  style={{
+                    background: "#f7e8c8",
+                    border: "1px solid #cdb78c",
+                    color: "#7a4a18",
+                  }}
+                >
+                  API Key 已过期，请重新输入今天的 Key。
+                </div>
+              )}
+
+              {/* 用一个永远隐藏的 dummy 字段骗浏览器把自动填充填到这里，而不是真实字段 */}
+              <input type="password" name="fake-decoy" tabIndex={-1} aria-hidden="true" autoComplete="off" style={{ display: "none" }} />
+
+              <label className="mb-1.5 block text-xs font-medium" style={{ color: "#334155" }}>
+                Davinci API Key <span style={{ color: "#8a6a3f", fontWeight: 400 }}>（每日刷新）</span>
+              </label>
+              <div className="relative">
+                <input
+                  type={showDavinci ? "text" : "password"}
+                  name="vm-davinci-key"
+                  value={davinciValue}
+                  onChange={(e) => { setDavinciValue(e.target.value); if (davinciError) setDavinciError(null); }}
+                  placeholder="输入 Davinci API Key"
+                  className="w-full rounded-lg px-3 py-2 pr-9 text-sm outline-none"
+                  style={{
+                    background: "rgba(255, 255, 255, 0.58)",
+                    color: "#0f172a",
+                    border: `1px solid ${davinciError ? "#ef4444" : "rgba(203, 213, 225, 0.9)"}`,
+                  }}
+                  autoFocus
+                  {...NO_AUTOFILL_PROPS}
+                  {...(davinciError ? { "data-error": "1" } : {})}
+                />
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={() => setShowDavinci((v) => !v)}
+                  aria-label={showDavinci ? "隐藏 Key" : "显示 Key"}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 flex h-6 w-6 items-center justify-center rounded hover:bg-slate-500/10"
+                >
+                  <EyeIcon off={!showDavinci} color="#64748b" />
+                </button>
+              </div>
+              {davinciError && (
+                <div className="mt-1 text-[11px]" style={{ color: "#dc2626" }}>{davinciError}</div>
+              )}
+
+              {/* Learnings Key 已经被记住时不再展示输入框, 只显示一行简单提示;
+                  用户想换 Key 可点"清除并重新输入"按钮把 storage 清掉, 让输入框重新出现. */}
+              {learningsSaved ? (
+                <div className="mt-3 flex items-center justify-between rounded-lg px-3 py-2 text-[11px]"
+                  style={{
+                    background: "rgba(255, 255, 255, 0.45)",
+                    border: "1px solid rgba(203, 213, 225, 0.7)",
+                    color: "#5a3a1c",
+                  }}>
+                  <span>
+                    Learnings API Key 已记住，<b>30 天</b>内无需再填
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      localStorage.removeItem(OPENAI_KEY);
+                      localStorage.removeItem(OPENAI_EXPIRY);
+                      setOpenaiValue("");
+                      setOpenaiError(null);
+                      setLearningsSaved(false);
+                    }}
+                    className="text-[11px] font-medium transition"
+                    style={{ color: "#45641f", textDecoration: "underline" }}
+                  >
+                    重新输入
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <label className="mb-1.5 mt-3 block text-xs font-medium" style={{ color: "#334155" }}>
+                    Learnings API Key
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showOpenai ? "text" : "password"}
+                      name="vm-learnings-key"
+                      value={openaiValue}
+                      onChange={(e) => { setOpenaiValue(e.target.value); if (openaiError) setOpenaiError(null); }}
+                      placeholder="输入 Learnings API Key"
+                      className="w-full rounded-lg px-3 py-2 pr-9 text-sm outline-none"
+                      style={{
+                        background: "rgba(255, 255, 255, 0.58)",
+                        color: "#0f172a",
+                        border: `1px solid ${openaiError ? "#ef4444" : "rgba(203, 213, 225, 0.9)"}`,
+                      }}
+                      onKeyDown={(e) => { if (e.key === "Enter" && bothFilled) save(); }}
+                      {...NO_AUTOFILL_PROPS}
+                      {...(openaiError ? { "data-error": "1" } : {})}
+                    />
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={() => setShowOpenai((v) => !v)}
+                      aria-label={showOpenai ? "隐藏 Key" : "显示 Key"}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 flex h-6 w-6 items-center justify-center rounded hover:bg-slate-500/10"
+                    >
+                      <EyeIcon off={!showOpenai} color="#64748b" />
+                    </button>
+                  </div>
+                  {openaiError && (
+                    <div className="mt-1 text-[11px]" style={{ color: "#dc2626" }}>{openaiError}</div>
+                  )}
+                </>
+              )}
+              <div className="mb-3" />
+
+              {/* 记住 30 天选项 + 信息气泡 */}
+              <div className="mb-4 flex items-center gap-2 text-xs" style={{ color: "#475569" }}>
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={rememberLongTerm}
+                    onChange={(e) => setRememberLongTerm(e.target.checked)}
+                    className="h-3.5 w-3.5 cursor-pointer"
+                    style={{ accentColor: "#2563eb" }}
+                  />
+                  <span>
+                    记住 Learnings Key <b>30 天</b>
+                  </span>
+                </label>
+
+                <div
+                  className="relative"
+                  onMouseEnter={() => setTipOpen(true)}
+                  onMouseLeave={() => setTipOpen(false)}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setTipOpen((v) => !v)}
+                    aria-label="使用说明"
+                    className="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold leading-none transition"
+                    style={{
+                      background: "rgba(226, 232, 240, 0.85)",
+                      color: "#64748b",
+                    }}
+                    onMouseEnter={(e) => {
+                      (e.currentTarget as HTMLElement).style.background = "rgba(203, 213, 225, 0.95)";
+                    }}
+                    onMouseLeave={(e) => {
+                      (e.currentTarget as HTMLElement).style.background = "rgba(226, 232, 240, 0.85)";
+                    }}
+                  >
+                    !
+                  </button>
+                  {tipOpen && (
+                    <div
+                      role="tooltip"
+                      className="absolute right-0 top-6 z-10 w-60 rounded-lg px-3 py-2 text-[11px] leading-relaxed shadow-lg"
+                      style={{
+                        background: "rgba(255, 255, 255, 0.94)",
+                        color: "#475569",
+                        border: "1px solid rgba(226, 232, 240, 0.9)",
+                      }}
+                    >
+                      两个 Key 仅保存在你本地浏览器，不会上传或提交到任何仓库。Davinci Key 每天自动刷新；Learnings Key 勾选记住则 30 天有效，不勾选则仅当天有效。
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={save}
+                disabled={!bothFilled || verifying}
+                className="w-full rounded-lg py-2 text-sm font-medium transition disabled:opacity-40"
+                style={{
+                  background: bothFilled ? "rgba(255, 255, 255, 0.52)" : "rgba(148, 163, 184, 0.24)",
+                  color: bothFilled ? "#45641f" : "rgba(69, 100, 31, 0.55)",
+                  border: bothFilled ? "1px solid #45641f" : "1px solid rgba(69, 100, 31, 0.35)",
+                }}
+              >
+                {verifying ? "校验中…" : "登录"}
+              </button>
+              </>
+              )}
           </div>
         </>,
         document.body,

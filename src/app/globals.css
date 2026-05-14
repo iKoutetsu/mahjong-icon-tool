@@ -219,19 +219,61 @@ body {
   }
 }
 
-::-webkit-scrollbar {
+/* ──────────────────────────────────────────────────────────────────────────
+   Scrollbar 主题（与木框/纸面装饰一致）
+   - 整页滚动 (html / body) 走"米黄槽 + 木色拇指"的复古调子
+   - 应用内部出现的小型滚动列表（细化网格、历史 modal 等）继承同样配色，
+     但宽度细一档, 不抢镜
+   ────────────────────────────────────────────────────────────────────────── */
+
+/* WebKit (Chrome / Edge / Safari) ─ 主滚动容器: <main>
+   page.tsx 把 outer div 改成 h-screen, scroll 落在 main 而不是 body,
+   这样滚动条只出现在 header 下方, 不会压到顶栏木块. */
+main::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+main::-webkit-scrollbar-track {
+  background: linear-gradient(to right, #ead6b0 0%, #f0e0c2 50%, #ead6b0 100%);
+  box-shadow: inset 1px 0 0 rgba(110, 70, 30, 0.12), inset -1px 0 0 rgba(110, 70, 30, 0.12);
+}
+main::-webkit-scrollbar-thumb {
+  /* 木色胶囊: 中间偏亮, 两侧渐深, 模拟一截抛光木条 */
+  background: linear-gradient(to right, #6b4a2b 0%, #8b5a2b 35%, #a06d36 50%, #8b5a2b 65%, #6b4a2b 100%);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  box-shadow: inset 0 1px 1px rgba(255, 220, 170, 0.18), 0 1px 2px rgba(50, 30, 10, 0.18);
+}
+main::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(to right, #553a20 0%, #7a4f24 35%, #9d6a30 50%, #7a4f24 65%, #553a20 100%);
+  background-clip: padding-box;
+}
+main::-webkit-scrollbar-corner {
+  background: #f0e0c2;
+}
+
+/* Firefox: scrollbar-color 给 main, 主色配米黄槽 */
+main {
+  scrollbar-color: #8b5a2b #f0e0c2;
+  scrollbar-width: thin;
+}
+
+/* 应用内部的其它小滚动列表 (历史 modal / 细化网格 / lightbox 等) ─ 细一档, 配色更轻盈
+   排除 main, 避免吃掉主木色滚动条规则. */
+*:not(html):not(body):not(main)::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
-::-webkit-scrollbar-track {
+*:not(html):not(body):not(main)::-webkit-scrollbar-track {
   background: transparent;
 }
-::-webkit-scrollbar-thumb {
-  background: var(--border-hover);
-  border-radius: var(--radius-full);
+*:not(html):not(body):not(main)::-webkit-scrollbar-thumb {
+  background: #c4a880;
+  border-radius: 999px;
 }
-::-webkit-scrollbar-thumb:hover {
-  background: var(--mute);
+*:not(html):not(body):not(main)::-webkit-scrollbar-thumb:hover {
+  background: #8b5a2b;
 }
 
 input:focus, textarea:focus, button:focus-visible {
