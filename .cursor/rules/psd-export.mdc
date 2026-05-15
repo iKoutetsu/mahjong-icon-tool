@@ -1,0 +1,26 @@
+---
+description: PSD 导出 / 预览相关代码的修改护栏
+globs: src/app/api/export-psd/**,src/components/PsdPreview.tsx,src/components/WorkflowPanel.tsx
+alwaysApply: false
+---
+
+# PSD 改动护栏
+
+## 智能对象结构必须保留
+
+- 改 `lf.data` 时不要破坏 placedLayer 容器：layer 的 `name` / `id` / `transform` / 大小都不动，只改内部 `imageData`。
+- **金牌 PSB 是嵌套结构**（金色底纹 + 内层"图层 1"图标）。空槽位透明化只透明化最内层"图层 1"，金色背景必须保留。
+- **effectBoard 是 raster 缓存**：任何对 lf 的改动都要同步反查 `placedLayer.id` → 清掉对应 raster `imageData`，否则预览图会残留旧像素。
+
+## 用户 transform 必须烤进 lf
+
+- 前端的 `psdSlotScales` / `psdSlotOffsets` 要 POST 给服务端
+- 服务端用 `imageToRGBATransformed` 把 transform 烤进 icon canvas 并写回 `layer.imageData`
+- **不要动 `placedLayer.transform`**，否则 slot 会从 artboard 上的占位错位（金边 / 底框对不齐）
+- 三条链路全部应用：牌花组（paiHuaGroup）、金麻将组（goldGroup）、效果图（effectBoard）
+
+## 预览端 vs 导出端可以不一致
+
+- 用户多次说过"导出 PSD 不需要改动，只改预览"
+- 改预览端 CSS（`PsdPreview.tsx`）不要顺手改导出端的 `fillRatio`
+- 导出端的 `fillRatio = 0.85` 是经过用户验证的视觉比例，不要动
