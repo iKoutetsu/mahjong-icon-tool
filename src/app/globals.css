@@ -2,6 +2,12 @@
 @tailwind components;
 @tailwind utilities;
 
+/* 显式 light-only: CSS 层兜底, 即便 meta 标签被代理 / 浏览器忽略,
+   现代浏览器也会读这条规则跳过 Auto Dark Mode 强制反色. */
+:root {
+  color-scheme: light;
+}
+
 /* Hex fallbacks for browsers that do not support oklch() (e.g. CEP Chromium) */
 :root {
   --ink: #1c1d2e;

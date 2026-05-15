@@ -369,7 +369,7 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
               不再使用 data-skin="draft"，避免主模块木框、伪元素、position、padding 规则误伤。
               只把 paper-base + paper-texture 作为卡片背景自适应铺满，外轮廓仍保持原始登录框圆角。 */}
           <div
-            className="fixed left-1/2 top-1/2 z-[9999] w-[22rem] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-2xl p-5 shadow-2xl"
+            className="fixed left-1/2 top-1/2 z-[9999] w-[22rem] -translate-x-1/2 -translate-y-1/2 rounded-2xl p-5 shadow-2xl"
             style={{
               background:
                 "radial-gradient(circle at 14% 96%, rgba(240, 224, 194, 0.34) 0%, rgba(240, 224, 194, 0.18) 20%, rgba(240, 224, 194, 0) 46%), " +
@@ -577,7 +577,7 @@ export function ApiKeySetting({ onStatusChange, inline }: { onStatusChange?: (ha
                   {tipOpen && (
                     <div
                       role="tooltip"
-                      className="absolute right-0 top-6 z-10 w-60 rounded-lg px-3 py-2 text-[11px] leading-relaxed shadow-lg"
+                      className="absolute right-0 top-6 z-[10001] w-60 rounded-lg px-3 py-2 text-[11px] leading-relaxed shadow-lg"
                       style={{
                         background: "rgba(255, 255, 255, 0.94)",
                         color: "#475569",
