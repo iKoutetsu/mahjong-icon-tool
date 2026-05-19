@@ -5,6 +5,8 @@ node_modules
 *.log
 .DS_Store
 generated/
+# PM2 + watchdog 运行时产物 (日志 / 持久化状态), 不入库
+logs/
 debug-*.log
 # Claude Code 本地配置（含 API Key，不入库）
 .claude/settings.local.json

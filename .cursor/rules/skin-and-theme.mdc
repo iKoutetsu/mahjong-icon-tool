@@ -1,0 +1,38 @@
+---
+description: 视觉皮肤、主题、布局相关代码的护栏
+globs: src/app/layout.tsx,src/app/globals.css,src/app/skin.css,src/components/**.tsx
+alwaysApply: false
+---
+
+# 视觉护栏
+
+## color-scheme 必须保持 light only
+
+- `<head>` 的 `<meta name="color-scheme" content="light only">` **不要删**
+- `globals.css :root` 的 `color-scheme: light` **不要删**
+- 这两条是防同事浏览器 Auto Dark Mode 把整页染棕的关键防线
+- 任何新建的 HTML 模板 / 仪表盘也要带这两条
+
+## dark mode 已废弃
+
+- 不要再读写 `localStorage("dark-mode")`
+- 不要在 layout.tsx bootstrap 脚本里给 `<html>` 加 `.dark` class
+- `globals.css` 里的 `.dark { }` 块是历史遗留，**不要给它加新规则**也不要主动删（怕跟其他地方耦合）
+
+## 皮肤白名单
+
+- `PsdPreview` 组件整棵子树**不参与换肤**：保持原白底 + 绿毡棋盘观感
+- 添加新装饰只在 `data-skin="draft"` section 内生效
+- 新组件如果要包装，先标 `data-skin-zone="..."`
+
+## 板块木框 = 单张烘焙图
+
+- 板块外壳用 `public/skin/module-bg.png` 做 9-slice border-image
+- **不要回退到三层叠加**（paper-base + paper-texture + frame-wood 在浏览器缩放下子像素错位会漏白边）
+- 改板块视觉前先去 `scripts/bake-module-bg-v2.mjs` 重烤 png
+
+## 模态框慎用 overflow-hidden
+
+- 卡片背景是 inline `radial-gradient` 时，`border-radius` 本身就会裁圆角，**不需要 `overflow-hidden`**
+- 一旦加了 `overflow-hidden`，所有 absolute 定位的子元素（tooltip / dropdown 等）超出卡片边界都会被切
+- 默认不加，需要时才加

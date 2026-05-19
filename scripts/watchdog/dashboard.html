@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light only" />
+  <title>麻将工具 监控台</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, "Segoe UI", "Microsoft Yahei", sans-serif;
+      background: linear-gradient(180deg, #f0e0c2 0%, #f8ecd6 100%);
+      color: #3d2210;
+      min-height: 100vh;
+    }
+    h1 { margin: 0 0 24px 0; font-size: 22px; }
+    h1 .sub { font-size: 13px; font-weight: 400; color: #6a4d2a; margin-left: 8px; }
+    .row {
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      gap: 24px;
+      max-width: 1280px;
+      margin: 0 auto;
+    }
+    @media (max-width: 800px) { .row { grid-template-columns: 1fr; } }
+    .card {
+      background: rgba(255, 255, 255, 0.55);
+      border: 1px solid #c8b083;
+      border-radius: 12px;
+      padding: 18px;
+      box-shadow: 0 4px 16px rgba(60, 40, 12, 0.08);
+    }
+    .status { text-align: center; }
+    .light {
+      width: 80px;
+      height: 80px;
+      border-radius: 50%;
+      margin: 12px auto 16px auto;
+      box-shadow: 0 0 28px currentColor;
+      transition: background 0.3s, color 0.3s;
+    }
+    .light.ok { background: #45a049; color: rgba(69, 160, 73, 0.6); }
+    .light.warn { background: #d8a13c; color: rgba(216, 161, 60, 0.6); }
+    .light.bad { background: #c53d3d; color: rgba(197, 61, 61, 0.6); }
+    .light.unknown { background: #999; color: rgba(153, 153, 153, 0.6); }
+    .status-text { font-size: 18px; font-weight: 700; }
+    .meta { font-size: 12px; color: #6a4d2a; margin-top: 14px; line-height: 1.8; text-align: left; }
+    .meta b { color: #3d2210; }
+    .lan-list a {
+      display: block;
+      color: #45641f;
+      text-decoration: none;
+      font-size: 11px;
+      word-break: break-all;
+      padding: 1px 0;
+    }
+    .lan-list a:hover { text-decoration: underline; }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 20px;
+    }
+    button {
+      padding: 9px 12px;
+      border: 1px solid #45641f;
+      background: rgba(255, 255, 255, 0.7);
+      color: #45641f;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+      font-family: inherit;
+      font-weight: 500;
+      transition: background 0.15s, color 0.15s;
+    }
+    button:hover:not(:disabled) { background: #45641f; color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.danger { border-color: #c53d3d; color: #c53d3d; }
+    button.danger:hover:not(:disabled) { background: #c53d3d; color: #fff; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th, td {
+      padding: 7px 10px;
+      text-align: left;
+      border-bottom: 1px solid #e0d4b8;
+      vertical-align: top;
+    }
+    th {
+      background: rgba(196, 168, 128, 0.18);
+      font-weight: 600;
+      color: #5a3a1c;
+    }
+    .ok-cell { color: #45a049; font-weight: 600; }
+    .fail-cell { color: #c53d3d; font-weight: 600; }
+    .warn-cell { color: #d8a13c; font-weight: 600; }
+    .section-title {
+      font-size: 14px;
+      font-weight: 700;
+      margin-bottom: 10px;
+      color: #5a3a1c;
+    }
+    .section-title:not(:first-child) { margin-top: 28px; }
+    .empty { text-align: center; color: #aaa; padding: 24px; font-size: 12px; }
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #3d2210;
+      color: #f3eddc;
+      padding: 11px 18px;
+      border-radius: 6px;
+      font-size: 13px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.3s;
+      max-width: 80vw;
+    }
+    .toast.show { opacity: 1; }
+    small { color: #888; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <h1>麻将工具 监控台<span class="sub">自动监测 · 自动恢复</span></h1>
+  <div class="row">
+    <div class="card status">
+      <div id="light" class="light unknown"></div>
+      <div id="statusText" class="status-text">加载中...</div>
+      <div id="meta" class="meta"></div>
+      <div class="actions">
+        <button onclick="checkNow()" id="btn-check">立即检查一次</button>
+        <button onclick="restart('restart')" id="btn-restart">pm2 restart 主服务</button>
+        <button onclick="restart('full-restart')" id="btn-full" class="danger">完整部署 (stop+build+start)</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="section-title">最近 30 次自检</div>
+      <table id="checks">
+        <thead><tr><th style="width:160px">时间</th><th style="width:60px">结果</th><th style="width:70px">耗时</th><th>说明</th></tr></thead>
+        <tbody><tr><td colspan="4" class="empty">暂无</td></tr></tbody>
+      </table>
+      <div class="section-title">重启历史</div>
+      <table id="restarts">
+        <thead><tr><th style="width:160px">时间</th><th style="width:80px">模式</th><th style="width:60px">结果</th><th>原因 / 详情</th></tr></thead>
+        <tbody><tr><td colspan="4" class="empty">暂无</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let inFlight = false;
+
+    async function refresh() {
+      try {
+        const r = await fetch('/api/status');
+        const data = await r.json();
+        render(data);
+      } catch (e) {
+        document.getElementById('statusText').textContent = '监控台无响应';
+        document.getElementById('light').className = 'light bad';
+      }
+    }
+
+    function render(d) {
+      const light = document.getElementById('light');
+      const text = document.getElementById('statusText');
+      const meta = document.getElementById('meta');
+
+      let lightClass = 'unknown', stateText = '未知';
+      if (d.restartInProgress) {
+        lightClass = 'warn';
+        stateText = '重启中...';
+      } else if (d.lastResult === 'ok') {
+        lightClass = 'ok';
+        stateText = '正常';
+      } else if (d.lastResult === 'fail') {
+        if (d.consecutiveFailures >= d.config.FAIL_THRESHOLD) {
+          lightClass = 'bad';
+          stateText = '故障';
+        } else {
+          lightClass = 'warn';
+          stateText = '检查失败 ' + d.consecutiveFailures + '/' + d.config.FAIL_THRESHOLD;
+        }
+      }
+      light.className = 'light ' + lightClass;
+      text.textContent = stateText;
+
+      const lanLinks = (d.lanIPs || []).map(ip => {
+        const u = `http://${ip}:${d.config.PROD_PORT}`;
+        return `<a href="${u}" target="_blank">${u}</a>`;
+      }).join('');
+      const ago = d.lastCheckAt
+        ? Math.round((Date.now() - new Date(d.lastCheckAt).getTime()) / 1000) + 's 前'
+        : '从未';
+      meta.innerHTML = `
+        <div>主服务: <b>${escapeHtml(d.config.PROD_NAME)}</b> @ :${d.config.PROD_PORT}</div>
+        <div>检查间隔: <b>${d.config.CHECK_INTERVAL_MS / 1000}s</b> · 失败阈值: <b>${d.config.FAIL_THRESHOLD}</b></div>
+        <div>上次检查: <b>${ago}</b></div>
+        <div style="margin-top:10px">局域网入口:</div>
+        <div class="lan-list"><a href="http://localhost:${d.config.PROD_PORT}" target="_blank">http://localhost:${d.config.PROD_PORT}</a>${lanLinks}</div>
+      `;
+
+      const checks = (d.checkHistory || []).slice(-30).reverse();
+      const cb = document.querySelector('#checks tbody');
+      cb.innerHTML = checks.length === 0
+        ? '<tr><td colspan="4" class="empty">暂无</td></tr>'
+        : checks.map(c => `
+            <tr>
+              <td>${shortTime(c.at)}</td>
+              <td class="${c.ok ? 'ok-cell' : 'fail-cell'}">${c.ok ? 'OK' : 'FAIL'}</td>
+              <td>${c.latencyMs}ms</td>
+              <td>${escapeHtml(c.reason || '')}</td>
+            </tr>`).join('');
+
+      const rs = (d.restartHistory || []).slice().reverse();
+      const rb = document.querySelector('#restarts tbody');
+      rb.innerHTML = rs.length === 0
+        ? '<tr><td colspan="4" class="empty">暂无</td></tr>'
+        : rs.map(r => {
+            const cls = r.ok === null ? 'warn-cell' : (r.ok ? 'ok-cell' : 'fail-cell');
+            const flag = r.ok === null ? '...' : (r.ok ? 'OK' : 'FAIL');
+            return `
+              <tr>
+                <td>${shortTime(r.at)}</td>
+                <td>${escapeHtml(r.mode)}</td>
+                <td class="${cls}">${flag}</td>
+                <td>${escapeHtml(r.reason)}<br><small>${escapeHtml(r.detail || '')}</small></td>
+              </tr>`;
+          }).join('');
+
+      const lock = d.restartInProgress || inFlight;
+      ['btn-check', 'btn-restart', 'btn-full'].forEach(id => {
+        document.getElementById(id).disabled = lock;
+      });
+    }
+
+    function shortTime(iso) {
+      try {
+        const d = new Date(iso);
+        return d.toLocaleString('zh-CN', {
+          month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', second: '2-digit',
+          hour12: false,
+        });
+      } catch { return iso || ''; }
+    }
+
+    function escapeHtml(s) {
+      return String(s == null ? '' : s).replace(/[<>&"']/g, c =>
+        ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[c])
+      );
+    }
+
+    function toast(msg) {
+      const t = document.getElementById('toast');
+      t.textContent = msg;
+      t.classList.add('show');
+      clearTimeout(toast._h);
+      toast._h = setTimeout(() => t.classList.remove('show'), 3000);
+    }
+
+    async function checkNow() {
+      if (inFlight) return;
+      inFlight = true;
+      toast('立即检查中...');
+      try {
+        const r = await fetch('/api/check-now', { method: 'POST' });
+        const data = await r.json();
+        toast(data.ok ? '检查通过 (' + data.latencyMs + 'ms)' : '检查失败: ' + data.reason);
+      } catch (e) {
+        toast('请求失败: ' + e.message);
+      } finally {
+        inFlight = false;
+        refresh();
+      }
+    }
+
+    async function restart(mode) {
+      if (inFlight) return;
+      const isFull = mode === 'full-restart';
+      const tip = isFull
+        ? '完整部署 (会先 stop, 然后 build, 再 start, 大约 1 分钟, 期间网页会短暂打不开)'
+        : 'pm2 restart 主服务 (秒级, 会短暂中断)';
+      if (!confirm('确定要执行: ' + tip + ' ？')) return;
+      inFlight = true;
+      toast(isFull ? '完整部署中, 约 1 分钟...' : '重启中...');
+      try {
+        const r = await fetch('/api/' + mode, { method: 'POST' });
+        const data = await r.json();
+        toast(data.ok ? '操作完成' : '操作失败: ' + (data.detail || data.reason || '未知'));
+      } catch (e) {
+        toast('请求失败: ' + e.message);
+      } finally {
+        inFlight = false;
+        refresh();
+      }
+    }
+
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>

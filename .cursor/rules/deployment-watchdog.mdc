@@ -1,0 +1,46 @@
+---
+description: PM2 部署、看门狗、监控台相关脚本的修改护栏
+globs: scripts/watchdog/**,ecosystem*.cjs,scripts/deploy.ps1,scripts/health-check.ps1,scripts/setup-windows-startup.ps1
+alwaysApply: false
+---
+
+# 部署 / 监控台护栏
+
+## PM2 配置文件命名
+
+- PM2 只把文件名包含 `.config.{js,cjs,mjs}` 子串的当作 ecosystem 配置文件
+- 否则会把整个 `.cjs` 当成普通脚本执行（来源：`pm2/lib/Common.js#isConfigFile`）
+- 新增 PM2 配置必须命名 `xxx.config.cjs`，**不要叫 `xxx.cjs`**
+- 主配置 `ecosystem.config.cjs` 的端口号 / args **绝对不要 commit 改动**（用户多次明确要求）
+
+## 部署三步式
+
+- 改完源码部署一律走：`prod:stop` → `npm run build` → `npm run prod:start`
+- **绝不用 `pm2 reload`**：fork 模式下若新进程 EADDRINUSE 退出，老进程反而保活，但内存里引用的资源文件名已被新 build 覆盖，远程拉就 400
+- 看门狗 `/api/full-restart` 端点跑的就是这三步，可以做完整部署
+
+## 健康检查必须三件套
+
+主服务（:3000）的健康检查必须同时验：
+
+1. HTTP 200
+2. HTML `<title>` 包含 `节日麻将图标生成器`（防被冒名进程占端口）
+3. HTML 里第一个 `_next/static/css/*.css` 链接也能 fetch 到 200（防 stale process 引用过期文件名）
+
+`scripts/watchdog/server.mjs#performHealthCheck` 是参考实现，不要简化成"只看 200"。
+
+## 端口分配
+
+- `:3000` → `design-ref-studio-prod`（主服务，**有另一个本地 app 也想占 3000**）
+- `:3001` → `design-ref-studio-dev`（dev 服务）
+- `:3030` → `design-ref-studio-watchdog`（看门狗 / 监控台）
+
+修改任何端口号前先确认归属 PID（`Get-NetTCPConnection -LocalPort N`）。
+
+## 看门狗逻辑约束
+
+- **重启冷却** `RESTART_COOLDOWN_MS=60000`：60 秒内只允许重启一次，防雪崩
+- **失败阈值** `FAIL_THRESHOLD=3`：连续失败 3 次才触发自动重启
+- 用户手动通过仪表盘按钮触发的"完整部署"会**绕过冷却**（mode='full' 时跳过冷却检查）
+- 看门狗自身也用 PM2 托管 + `max_memory_restart: "200M"`，防止它自己内存泄漏拖死系统
+- 修改这些参数前先想清楚：调短冷却会把雪崩风险拉回来，调高阈值会让恢复变慢
