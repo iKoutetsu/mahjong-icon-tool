@@ -28,9 +28,12 @@ export default function RootLayout({
   return (
     <html lang="zh-CN" className={`${display.variable} ${body.variable}`} suppressHydrationWarning>
       <head>
+        {/* 显式声明 light-only, 避免 Chrome Auto Dark Mode / 国产浏览器夜间模式
+            对未声明 color-scheme 的页面自动反色 (现象: 同事电脑上整页偏棕). */}
+        <meta name="color-scheme" content="light only" />
         <script
           dangerouslySetInnerHTML={{
-            __html: `(function(){try{var d=localStorage.getItem("dark-mode");if(d==="true")document.documentElement.classList.add("dark");var t=new Date();var today=t.getFullYear()+"-"+String(t.getMonth()+1).padStart(2,"0")+"-"+String(t.getDate()).padStart(2,"0");var dk=localStorage.getItem("design-ref-studio-davinci-apikey");var dkd=localStorage.getItem("design-ref-studio-davinci-apikey-date");var ok=localStorage.getItem("design-ref-studio-apikey");var oke=localStorage.getItem("design-ref-studio-apikey-expiry");var davinciOk=dk&&dk.trim()&&dkd===today;var openaiOk=ok&&ok.trim()&&oke&&today<=oke;var needLogin=!davinciOk||!openaiOk;if(needLogin){document.documentElement.dataset.needLogin="1"}}catch(e){}})()`,
+            __html: `(function(){try{var t=new Date();var today=t.getFullYear()+"-"+String(t.getMonth()+1).padStart(2,"0")+"-"+String(t.getDate()).padStart(2,"0");var dk=localStorage.getItem("design-ref-studio-davinci-apikey");var dkd=localStorage.getItem("design-ref-studio-davinci-apikey-date");var ok=localStorage.getItem("design-ref-studio-apikey");var oke=localStorage.getItem("design-ref-studio-apikey-expiry");var davinciOk=dk&&dk.trim()&&dkd===today;var openaiOk=ok&&ok.trim()&&oke&&today<=oke;var needLogin=!davinciOk||!openaiOk;if(needLogin){document.documentElement.dataset.needLogin="1"}}catch(e){}})()`,
           }}
         />
         <style
