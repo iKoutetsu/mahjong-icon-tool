@@ -18,3 +18,7 @@ tsconfig.tsbuildinfo
 public/*.orig.*
 public/*.original.*
 public/*.prev.*
+# 节日主页 PSD 模板（127+ MB, 每人本地放, 不入库）
+public/templates/*.psd
+# 节日主页·跑图测试的输出图（每次跑都是几十~几百 MB, 本地保留即可, 不入库）
+out/

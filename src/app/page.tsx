@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiKeySetting } from "@/components/ApiKeySetting";
 import WorkflowPanel from "@/components/WorkflowPanel";
+import FestivalHomePanel from "@/components/FestivalHomePanel";
 
 const MODULES = [
   { id: "special", name: "节日主页" },
@@ -178,10 +179,12 @@ export default function Home() {
               <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
                 {m.id === "festival" ? (
                   <WorkflowPanel moduleId={m.id} moduleName={m.name} davinciLoggedIn={davinciLoggedIn} />
+                ) : m.id === "special" ? (
+                  /* 节日主页 — 完整复刻节日麻将工作流, 命名空间已隔离 (storage / IDB / API 各自独立).
+                     业务暂时保留麻将牌组逻辑, 后续按节日主页设计文档逐步替换为 6 区域装饰业务. */
+                  <FestivalHomePanel moduleName={m.name} davinciLoggedIn={davinciLoggedIn} />
                 ) : (
-                  /* 节日主页 (special) / 节日头像 (theme) 是另两条独立链路, 暂未上线.
-                     不渲染 WorkflowPanel 可省掉那两个 panel 的初始化开销和无用 API 调用;
-                     底层 localStorage / IndexedDB 数据不动, 后续接入工作流时历史不会丢. */
+                  /* 节日头像 (theme) 是另一条独立链路, 暂未上线. */
                   <div className="flex min-h-[60vh] items-center justify-center">
                     <p className="text-lg font-semibold text-ink dark:text-slate-200">
                       正在施工中...
