@@ -19,6 +19,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "re
 import { createPortal } from "react-dom";
 import JSZip from "jszip";
 import FestivalHomePsdPreview, { type FestivalHomePsdPreviewHandle } from "./FestivalHomePsdPreview";
+import type { FHDirection } from "@/lib/festival-home-direction-deriver";
 
 export interface FestivalHomePanelProps {
   moduleName?: string;
@@ -48,9 +49,9 @@ function storageKey(moduleId: string, base: string) {
   return moduleId === "festival" ? base : `${moduleId}-${base}`;
 }
 
-// 节日主页·每个 nano-pro 任务出 1 张 3 拼图, 切成 3 张子图;
-// 用户选 3/6/9 = 最终子图总数, 实际 nano-pro 任务数 = count/3.
-const COUNT_OPTIONS = [3, 6, 9] as const;
+// 2026-05-26 反推/few-shot 模式: 每个 nano-pro 任务出 1 张 16:9, 中线切成 2 张 4:5 子图;
+// 2026-05-27: 按钮值改为 2/4/6 = 最终子图数, nano-pro 任务数 = count / 2.
+const COUNT_OPTIONS = [2, 4, 6] as const;
 
 function loadHistory(mid: string): HistoryItem[] {
   if (typeof window === "undefined") return [];
@@ -79,6 +80,22 @@ function savePrevElements(mid: string, data: Record<string, string[]>) {
   if (typeof window === "undefined") return;
   try {
     localStorage.setItem(storageKey(mid, "theme-icon-generator-prev-elements"), JSON.stringify(data));
+  } catch {}
+}
+
+// 节日主页·方向去重: 按主题记录 Opus 已推导过的方向名, 下次生成时排除.
+function loadFhPrevDirections(mid: string): Record<string, string[]> {
+  if (typeof window === "undefined") return {};
+  try {
+    const r = localStorage.getItem(storageKey(mid, "fh-prev-directions"));
+    if (r) return JSON.parse(r);
+  } catch {}
+  return {};
+}
+function saveFhPrevDirections(mid: string, data: Record<string, string[]>) {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(storageKey(mid, "fh-prev-directions"), JSON.stringify(data));
   } catch {}
 }
 
@@ -170,19 +187,24 @@ function fmtTime(ts: number) {
 // 等节日主页业务接入完成（6 区域装饰、双画板 PSD、按区域规范切图）后, 改成 true 逐个开放.
 const SHOW_ADVANCED_STAGES = false;
 
-// 节日主页·草图设计阶段的跑图任务 / 批次.
-// 每个 nano-pro 任务出 1 张 3 拼图, 后端切成 3 张子图后回填到 savedUrls.
+// 节日主页·草图设计阶段的跑图任务 / 批次. (2026-05-26 反推模式)
+// 每个 nano-pro 任务出 1 张 16:9, 后端中线切成 2 张 4:5 子图后回填到 savedUrls.
 type FHTask = {
   taskId: string;
   status: "pending" | "completed" | "failed";
-  savedUrls?: string[]; // 完成后是 3 张切好的子图 URL
+  savedUrls?: string[]; // 完成后是 2 张切好的子图 URL (左方向 + 右方向)
   error?: string;
+  // 该任务两张子图各自的方向 (slotDirs[0]=左, slotDirs[1]=右). null = customPrompt 路径, 方向未知.
+  slotDirs?: (FHDirection | null)[];
+  // "拓展此方向" 产生的任务: kind="expand", sourceDirName = 来源方向名 (展示在下方拓展区).
+  kind?: "main" | "expand";
+  sourceDirName?: string;
 };
 type FHBatch = {
   id: string;
   theme: string;
-  count: number;  // 用户选的最终子图总数 (3/6/9)
-  rounds: number; // count / 3 = nano-pro 任务数
+  count: number;  // 最终子图数 (2/4/6, 前端按钮值)
+  rounds: number; // = count / 2 = nano-pro 任务数 (每任务出 2 张子图)
   prompt: string;
   startedAt: number;
   tasks: FHTask[];
@@ -200,7 +222,7 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
   //   fhBatches = 所有历史 batch (最新在 [0]), localStorage 持久化
   //   fhActiveId = 当前右侧展示的 batch id, 默认最新
   //   fhSelected = 选中的子图 savedUrl 集合 (跨 task, 仅在当前 active batch 内)
-  //   fhTaskPage = 当前 active batch 内显示哪一组 (1 task = 3 子图)
+  //   fhTaskPage = 当前 active batch 内显示哪一组 (1 task = 2 子图)
   //   fhLightbox = 双击放大查看的图片 URL 数组 + 当前索引
   //   fhHistPage = 历史记录列表的分页
   const [fhBatches, setFhBatches] = useState<FHBatch[]>([]);
@@ -208,11 +230,29 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
   const [fhLoading, setFhLoading] = useState(false);
   const [fhError, setFhError] = useState<string | null>(null);
   const fhPollingRef = useRef(new Set<string>());
+  // 分阶段进度条 (对齐节日麻将的平滑进度): 分析主题 → 正在生图 → 即将完成 → 完成
+  // fhBarPct 由动画 effect 平滑推进, fhBarDone 用于结束后短暂显示"完成"再隐藏
+  const [fhBarPct, setFhBarPct] = useState(0);
+  const [fhBarDone, setFhBarDone] = useState(false);
+  const fhBarWasGenRef = useRef(false);
   const [fhSelected, setFhSelected] = useState<Set<string>>(new Set());
   const [fhTaskPage, setFhTaskPage] = useState(0);
+  // 合成预览缓存: savedUrl → composite state
+  // Stage 1 实现: 用户在子图上点"主页预览"按钮时按需懒加载, 一次成功后缓存到本 Map
+  const [fhComposites, setFhComposites] = useState<Map<string, { previewUrl?: string; loading: boolean; error?: string }>>(new Map());
+  // 哪些子图正在显示合成预览模式 (用户切换状态)
+  const [fhCompositeOn, setFhCompositeOn] = useState<Set<string>>(new Set());
   const [fhLightbox, setFhLightbox] = useState<{ urls: string[]; idx: number } | null>(null);
   const [fhHistPage, setFhHistPage] = useState(0);
   const [fhConfirmClear, setFhConfirmClear] = useState(false);
+  // 方向去重: { 主题 → 已用方向名[] }, localStorage 持久化
+  const [fhPrevDirections, setFhPrevDirections] = useState<Record<string, string[]>>({});
+  useEffect(() => {
+    setFhPrevDirections(loadFhPrevDirections("festival-home"));
+  }, []);
+  // 取消生成: 提交请求 abort + 已取消 batch 集合 (轮询里据此停止)
+  const fhAbortRef = useRef<AbortController | null>(null);
+  const fhCancelledRef = useRef<Set<string>>(new Set());
 
   // localStorage 持久化 fhBatches (复用 storageKey: 当 moduleId="festival-home" 时自动加 festival-home- 前缀)
   const FH_HISTORY_KEY = storageKey(moduleId, "fh-batches");
@@ -259,7 +299,7 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
   }, [fhBatches]);
   const [isCEP, setIsCEP] = useState(false);
   const [theme, setTheme] = useState("");
-  const [count, setCount] = useState<number>(3);
+  const [count, setCount] = useState<number>(2);
   const [progress, setProgress] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -514,8 +554,7 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
   const THEME_STORAGE = storageKey(moduleId, "theme-icon-generator-theme");
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const s = localStorage.getItem(THEME_STORAGE);
-    if (s) setTheme(s);
+    // 2026-06-01: 进入模块时主题名称保持空 (像节日麻将一样), 不从 localStorage 恢复.
     const raw = loadHistory(moduleId);
 
     if (raw.length > 0) {
@@ -624,6 +663,23 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
     return key ? (prevElements[key]?.length ?? 0) : 0;
   }, [theme, prevElements]);
 
+  // 当前主题已记录的历史方向数 (用于去重栏显示)
+  const fhDirCount = useMemo(() => {
+    const key = theme.trim();
+    return key ? (fhPrevDirections[key]?.length ?? 0) : 0;
+  }, [theme, fhPrevDirections]);
+
+  const clearFhPrevDirections = useCallback(() => {
+    const key = theme.trim();
+    if (!key) return;
+    setFhPrevDirections((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      saveFhPrevDirections("festival-home", next);
+      return next;
+    });
+  }, [theme]);
+
   const addH = useCallback((d: GenerationResult) => {
     const it: HistoryItem = {
       ...d,
@@ -668,12 +724,72 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
     () => fhBatches.find((b) => b.id === fhActiveId) ?? null,
     [fhBatches, fhActiveId],
   );
+  // 生成进度 (复用节日麻将的"取消生成 / 进度"交互):
+  //   - 提交阶段 fhLoading=true 但还没建出 batch → 显示 5% "提交生成任务…"
+  //   - batch 建好后, 按 task 完成数 / 总数 计算百分比
+  //   - 当前 batch 还有 pending task 即视为"生成中" (按钮变取消, 进度条显示)
+  // 进度/生成中只看主任务 (kind!=="expand"), 拓展任务的 loading 在下方拓展区单独显示,
+  // 不应让"拓展此方向"把主生成按钮重新变成"取消生成".
+  const fhMainTasks = fhActive?.tasks.filter((t) => t.kind !== "expand") ?? [];
+  const fhTotalTasks = fhMainTasks.length;
+  const fhDoneTasks = fhMainTasks.filter((t) => t.status !== "pending").length;
+  const fhHasPending = fhMainTasks.some((t) => t.status === "pending");
+  const fhAnyCompleted = fhMainTasks.some((t) => t.status === "completed");
+  const fhGenerating = fhLoading || fhHasPending;
+  // 显示文案: 提交/推方向阶段(fhLoading)=分析主题; 生图阶段=正在生图; 接近完成=即将完成; 收尾=完成
+  const fhBarLabel = fhBarDone
+    ? "完成"
+    : fhLoading
+      ? "分析主题"
+      : fhBarPct < 85
+        ? "正在生图"
+        : "即将完成";
+  const fhProgress = Math.round(fhBarPct);
+
+  // 分阶段平滑进度动画 (对齐节日麻将): fhLoading 期 = 分析主题(封顶 30%),
+  // 之后轮询生图期 = 正在生图/即将完成(封顶 97%, 按已完成任务给真实下限),
+  // 结束后若有成图 → 冲到 100% 显示"完成" 1 秒再隐藏; 全失败/取消则直接清零.
+  useEffect(() => {
+    if (fhGenerating) {
+      fhBarWasGenRef.current = true;
+      setFhBarDone(false);
+      const id = setInterval(() => {
+        setFhBarPct((prev) => {
+          const analyzing = fhLoading;
+          const cap = analyzing ? 30 : 97;
+          const floor = analyzing
+            ? 5
+            : fhTotalTasks > 0
+              ? 30 + (fhDoneTasks / fhTotalTasks) * 60
+              : 30;
+          let next = Math.max(prev, floor, 5);
+          if (next < cap) next += Math.max(0.4, (cap - next) * 0.05);
+          return Math.min(next, cap);
+        });
+      }, 180);
+      return () => clearInterval(id);
+    }
+    // 非生成中: 仅当刚结束过一次生成才做收尾
+    if (!fhBarWasGenRef.current) return;
+    fhBarWasGenRef.current = false;
+    if (fhAnyCompleted) {
+      setFhBarPct(100);
+      setFhBarDone(true);
+      const t = setTimeout(() => {
+        setFhBarDone(false);
+        setFhBarPct(0);
+      }, 1000);
+      return () => clearTimeout(t);
+    }
+    setFhBarPct(0);
+    setFhBarDone(false);
+  }, [fhGenerating, fhLoading, fhTotalTasks, fhDoneTasks, fhAnyCompleted]);
   // 当前批次内的所有完成 URL (横跨所有 task) — 用于全选 / lightbox 翻页
   const fhAllUrls = useMemo(
     () => (fhActive?.tasks ?? []).flatMap((t) => t.savedUrls ?? []),
     [fhActive],
   );
-  // 当前页对应的 task (一组 = 3 张子图)
+  // 当前页对应的 task (一组 = 2 张子图)
   const fhCurrentTask = useMemo(() => {
     if (!fhActive) return null;
     const safeIdx = Math.min(Math.max(fhTaskPage, 0), fhActive.tasks.length - 1);
@@ -716,6 +832,71 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
     setFhLightbox({ urls: fhAllUrls, idx });
   }, [fhAllUrls]);
   const fhCloseLightbox = useCallback(() => setFhLightbox(null), []);
+
+  // 合成预览: 拉一次, 缓存, 后续切换不用重拉
+  const fhFetchComposite = useCallback(async (savedUrl: string) => {
+    setFhComposites((prev) => {
+      const next = new Map(prev);
+      next.set(savedUrl, { loading: true });
+      return next;
+    });
+    try {
+      const res = await fetch("/api/festival-home/preview-composite", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subImageUrl: savedUrl }),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        throw new Error(`HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      }
+      const data = (await res.json()) as { previewUrl?: string; error?: string };
+      if (!data.previewUrl) throw new Error(data.error || "无 previewUrl");
+      setFhComposites((prev) => {
+        const next = new Map(prev);
+        next.set(savedUrl, { previewUrl: data.previewUrl, loading: false });
+        return next;
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "合成失败";
+      setFhComposites((prev) => {
+        const next = new Map(prev);
+        next.set(savedUrl, { loading: false, error: msg });
+        return next;
+      });
+    }
+  }, []);
+
+  // 切换单张子图的"合成预览"模式 (lazy 加载, 第一次切到时才拉)
+  const fhToggleComposite = useCallback((savedUrl: string) => {
+    setFhCompositeOn((prev) => {
+      const next = new Set(prev);
+      const isOn = next.has(savedUrl);
+      if (isOn) {
+        next.delete(savedUrl);
+      } else {
+        next.add(savedUrl);
+        // 还没拉过 / 失败过 → 重新拉
+        const cached = fhComposites.get(savedUrl);
+        if (!cached?.previewUrl) {
+          fhFetchComposite(savedUrl);
+        }
+      }
+      return next;
+    });
+  }, [fhComposites, fhFetchComposite]);
+  // ESC 关闭大图预览 (仅在 fhLightbox 打开时挂监听, 避免影响其他键盘交互)
+  useEffect(() => {
+    if (!fhLightbox) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        fhCloseLightbox();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fhLightbox, fhCloseLightbox]);
   // 清空 + 删除单条
   const fhClearAll = useCallback(() => {
     setFhBatches([]);
@@ -759,6 +940,11 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
       };
 
       const tick = async () => {
+        // batch 已被用户取消 → 停止轮询
+        if (fhCancelledRef.current.has(batchId)) {
+          fhPollingRef.current.delete(taskId);
+          return;
+        }
         let res: Response;
         try {
           const qs = new URLSearchParams({ task: taskId });
@@ -820,8 +1006,27 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
     pollFestivalHomeTask(batchId, taskId, apiKey);
   }, [pollFestivalHomeTask]);
 
+  // 取消生成: 中断进行中的提交请求 + 把当前 batch 标记为已取消 (轮询据此停止),
+  // 未完成的 task 置为 failed("已取消"). 复用节日麻将"点按钮即取消"的交互。
+  const fhCancel = useCallback(() => {
+    fhAbortRef.current?.abort();
+    const b = fhBatches.find((x) => x.id === fhActiveId);
+    if (b) {
+      fhCancelledRef.current.add(b.id);
+      for (const t of b.tasks) {
+        if (t.status === "pending") fhPollingRef.current.delete(t.taskId);
+      }
+      setFhBatches((prev) => prev.map((x) =>
+        x.id !== b.id ? x : { ...x, tasks: x.tasks.map((t) => t.status === "pending" ? { ...t, status: "failed", error: "已取消" } : t) }
+      ));
+    }
+    setFhLoading(false);
+  }, [fhBatches, fhActiveId]);
+
   const handleRedrawSubmit = useCallback(async (e: FormEvent) => {
     e.preventDefault();
+    // 生成中再次点击 = 取消 (与节日麻将一致)
+    if (fhGenerating) { fhCancel(); return; }
     setFhError(null);
     if (!theme.trim()) { setFhError("请输入主题名称"); return; }
 
@@ -831,12 +1036,26 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
       return;
     }
 
+    const ac = new AbortController();
+    fhAbortRef.current = ac;
     setFhLoading(true);
     try {
       const res = await fetch("/api/festival-home/redraw", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ theme: theme.trim(), count, davinciApiKey: davinciApiKey?.trim() || undefined }),
+        signal: ac.signal,
+        body: JSON.stringify({
+          theme: theme.trim(),
+          count,
+          davinciApiKey: davinciApiKey?.trim() || undefined,
+          // Opus 4.8 推方向用的 key (Learnings 代理)
+          learningsApiKey:
+            typeof window !== "undefined"
+              ? localStorage.getItem(API_KEY_STORAGE)?.trim() || undefined
+              : undefined,
+          // 方向去重: 把该主题历史已用过的方向传给后端, Opus 本次排除
+          previousDirections: fhPrevDirections[theme.trim()] || [],
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -845,28 +1064,103 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
         return;
       }
 
+      // 新返回结构: data.tasks = [{ taskId, dirA, dirB }] (每任务左右两个不同方向).
+      const respTasks = (data.tasks as { taskId: string; dirA: FHDirection | null; dirB: FHDirection | null }[]) || [];
       const batch: FHBatch = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         theme: theme.trim(),
         count,
-        rounds: count / 3,
+        rounds: respTasks.length,
         prompt: data.prompt,
         startedAt: Date.now(),
-        tasks: (data.taskIds as string[]).map((tid) => ({ taskId: tid, status: "pending" })),
+        tasks: respTasks.map((t) => ({
+          taskId: t.taskId,
+          status: "pending" as const,
+          kind: "main" as const,
+          slotDirs: [t.dirA, t.dirB],
+        })),
       };
       setFhBatches((prev) => [batch, ...prev]);
       setFhActiveId(batch.id);
       setFhSelected(new Set());
       setFhTaskPage(0);
-      for (const tid of data.taskIds as string[]) {
-        pollFestivalHomeTask(batch.id, tid, davinciApiKey);
+
+      // 记录本次 Opus 推导出的所有方向 (N 个), 走 customPrompt 时 directionNames 为空, 跳过
+      const newDirs = (Array.isArray(data.directionNames) ? data.directionNames : [])
+        .filter((n: unknown): n is string => typeof n === "string" && n.trim().length > 0)
+        .map((n: string) => n.trim());
+      if (newDirs.length) {
+        const key = theme.trim();
+        setFhPrevDirections((prev) => {
+          const existing = prev[key] || [];
+          const merged = [...existing];
+          for (const n of newDirs) if (!merged.includes(n)) merged.push(n);
+          const updated = { ...prev, [key]: merged };
+          saveFhPrevDirections("festival-home", updated);
+          return updated;
+        });
+      }
+
+      for (const t of respTasks) {
+        pollFestivalHomeTask(batch.id, t.taskId, davinciApiKey);
       }
     } catch (err) {
+      // 用户主动取消 (abort) 不算错误
+      if (err instanceof DOMException && err.name === "AbortError") return;
       setFhError(err instanceof Error ? err.message : "提交异常");
     } finally {
+      fhAbortRef.current = null;
       setFhLoading(false);
     }
-  }, [theme, count, davinciLoggedIn, pollFestivalHomeTask]);
+  }, [theme, count, davinciLoggedIn, pollFestivalHomeTask, fhPrevDirections, fhGenerating, fhCancel]);
+
+  // 「拓展此方向」: 用某张子图的方向 (name+elements) 跑 1 个 nano-pro 任务,
+  // 左右都用该方向 → 切出 2 张同方向图, 作为 kind="expand" 任务追加到该 batch, 显示在下方拓展区.
+  const fhExpand = useCallback(async (batchId: string, dir: FHDirection) => {
+    const davinciApiKey = typeof window !== "undefined" ? localStorage.getItem(DAVINCI_API_KEY_STORAGE) : null;
+    if (!davinciApiKey?.trim() && !davinciLoggedIn) {
+      setFhError("请先点击右上角登录 Davinci API Key");
+      return;
+    }
+    const b = fhBatches.find((x) => x.id === batchId);
+    if (!b) return;
+    try {
+      const res = await fetch("/api/festival-home/redraw", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          theme: b.theme,
+          count: 2,
+          davinciApiKey: davinciApiKey?.trim() || undefined,
+          expandDirection: { name: dir.name, elements: dir.elements },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFhError(data?.error || `拓展失败 (${res.status})`);
+        return;
+      }
+      const respTasks = (data.tasks as { taskId: string; dirA: FHDirection | null; dirB: FHDirection | null }[]) || [];
+      const tid = respTasks[0]?.taskId;
+      if (!tid) { setFhError("拓展未返回任务"); return; }
+      // 追加 expand 任务到该 batch
+      setFhBatches((prev) => prev.map((x) =>
+        x.id !== batchId ? x : {
+          ...x,
+          tasks: [...x.tasks, {
+            taskId: tid,
+            status: "pending" as const,
+            kind: "expand" as const,
+            sourceDirName: dir.name,
+            slotDirs: [dir, dir],
+          }],
+        }
+      ));
+      pollFestivalHomeTask(batchId, tid, davinciApiKey);
+    } catch (err) {
+      setFhError(err instanceof Error ? err.message : "拓展异常");
+    }
+  }, [fhBatches, davinciLoggedIn, pollFestivalHomeTask]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -1517,7 +1811,7 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
                     type="text"
                     value={theme}
                     onChange={(e) => setTheme(e.target.value)}
-                    placeholder="例如：圣诞节、春节、海洋、咖啡店"
+                    placeholder="例如：万圣节、圣诞节、复活节、花卉"
                     className="h-12 w-full rounded-xl border border-blue-100 bg-white px-4 text-sm text-slate-900 shadow-sm placeholder:text-slate-400"
                     autoComplete="off"
                     spellCheck={false}
@@ -1553,22 +1847,56 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
                   </div>
                 </div>
 
-                {/* Submit */}
+                {/* 方向去重栏 (复用节日麻将页面设计/字体/按钮: 记录历史方向, 本次自动排除) */}
+                <div className="flex items-center justify-between rounded-xl border border-amber-100 bg-amber-50/60 px-3 py-2">
+                  <p className="text-xs text-amber-700">
+                    已记录 <span className="font-semibold">{fhDirCount}</span> 个历史方向
+                    {fhDirCount > 0 ? "，本次将自动去重" : ""}
+                  </p>
+                  {fhDirCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearFhPrevDirections}
+                      className="rounded-md border border-[#7a9352] bg-white px-2.5 py-1 text-[12px] leading-none text-[#45641f] hover:bg-[#e8efd9]"
+                    >
+                      重置
+                    </button>
+                  )}
+                </div>
+
+                {/* Submit (复用节日麻将: 生成中变"取消生成"红色, 点击即取消) */}
                 <button
                   type="submit"
                   data-skin-btn="primary-hero"
-                  data-skin-state={fhLoading ? "loading" : !davinciLoggedIn ? "disabled" : "default"}
-                  disabled={fhLoading || !davinciLoggedIn}
+                  data-skin-state={fhGenerating ? "loading" : !davinciLoggedIn ? "disabled" : "default"}
+                  disabled={!davinciLoggedIn && !fhGenerating}
                   className={`h-12 w-full rounded-xl text-sm font-semibold text-white shadow-lg transition hover:opacity-95 ${
-                    fhLoading
+                    fhGenerating
                       ? "bg-gradient-to-r from-red-500 to-orange-500 shadow-red-500/20"
                       : !davinciLoggedIn
                         ? "cursor-not-allowed bg-slate-400 shadow-slate-300/30"
                         : "bg-gradient-to-r from-blue-600 to-sky-500 shadow-blue-500/20"
                   }`}
                 >
-                  {fhLoading ? "提交中…" : davinciLoggedIn ? "开始生成" : "请先登录"}
+                  {fhGenerating ? "取消生成" : davinciLoggedIn ? "开始生成" : "请先登录"}
                 </button>
+
+                {/* Progress (复用节日麻将: 分阶段平滑进度) */}
+                {(fhGenerating || fhBarDone) && (
+                  <div className="rounded-2xl border border-blue-100 bg-blue-50/60 p-4">
+                    <div className="mb-2 flex items-center justify-between text-xs">
+                      <span className="font-medium text-slate-600">进度</span>
+                      <span className="font-semibold text-blue-700">{fhProgress}%</span>
+                    </div>
+                    <div className="h-2 overflow-hidden rounded-full bg-white">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-blue-500 to-cyan-400 transition-all duration-300"
+                        style={{ width: `${fhProgress}%` }}
+                      />
+                    </div>
+                    <p className="mt-2 text-xs text-slate-500">{fhBarLabel}</p>
+                  </div>
+                )}
 
                 {fhError && (
                   <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -1605,7 +1933,8 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
                       <div className="grid grid-cols-2 gap-2">
                         {hSlice.map((b) => {
                           const allUrls = b.tasks.flatMap((t) => t.savedUrls ?? []);
-                          const done = b.tasks.filter((t) => t.status === "completed").length;
+                          // 进度按子图数统计 (1 任务 = 2 子图), 跟 b.count (= 最终子图数) 单位一致
+                          const done = allUrls.length;
                           const isActive = b.id === fhActiveId;
                           return (
                             <div
@@ -1618,11 +1947,11 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
                               }`}
                               title={b.theme}
                             >
-                              <div className="grid grid-cols-3 gap-0.5 overflow-hidden rounded">
-                                {Array.from({ length: 3 }).map((_, i) => {
+                              <div className="grid grid-cols-2 gap-0.5 overflow-hidden rounded">
+                                {Array.from({ length: 2 }).map((_, i) => {
                                   const u = allUrls[i];
                                   return (
-                                    <div key={i} className="relative bg-slate-100" style={{ paddingBottom: "200%" }}>
+                                    <div key={i} className="relative bg-slate-100" style={{ paddingBottom: "125%" }}>
                                       {u && (
                                         /* eslint-disable-next-line @next/next/no-img-element */
                                         <img src={u} alt="" className="absolute inset-0 h-full w-full object-cover" />
@@ -1776,7 +2105,7 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
                 {fhActive ? (
                   /* 节日主页·跑图结果 (优先于旧的 active/绿色占位).
                      UI 风格仿节日麻将: 网格 + 勾选 + 全选 + 翻页 + 双击大图 + 右下角"草图调整"按钮.
-                     比例适配: 1:2 竖向 (节日主页), 3 列网格, 每页 1 个 task (= 3 张子图). */
+                     比例适配: 4:5 竖向 (节日主页, 16:9 中线切半), 2 列网格, 每页 1 个 task (= 2 张子图). */
                   <FestivalHomeActiveView
                     active={fhActive}
                     taskPage={fhTaskPage}
@@ -1788,6 +2117,10 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
                     onDoubleClick={fhOpenLightbox}
                     onPlace={fhPlaceSelected}
                     onRetryTask={fhRetryTask}
+                    composites={fhComposites}
+                    compositeOn={fhCompositeOn}
+                    onToggleComposite={fhToggleComposite}
+                    onExpand={fhExpand}
                   />
                 ) : active ? (
                   <div data-skin-zone="result-card" className="flex flex-col overflow-hidden rounded-xl border border-dashed border-blue-200 bg-white dark:border-slate-600 dark:bg-slate-800">
@@ -3268,8 +3601,10 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
       {fhLightbox && typeof document !== "undefined" && (() => {
         const total = fhLightbox.urls.length;
         const ci = ((fhLightbox.idx % total) + total) % total;
-        const url = fhLightbox.urls[ci];
-        if (!url) return null;
+        const rawUrl = fhLightbox.urls[ci];
+        if (!rawUrl) return null;
+        // 2026-06-01: 合成预览暂关 (旧切图规则废弃, 等新规则). lightbox 只显示原图.
+        const url = rawUrl;
         return createPortal(
           <div className="fixed inset-0 z-[9998] flex flex-col bg-black/95 backdrop-blur-sm cursor-pointer" onClick={fhCloseLightbox}>
             <div className="flex shrink-0 items-center justify-between px-4 py-3">
@@ -3279,6 +3614,7 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
                 </svg>
               </button>
               <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                {/* 2026-06-01: "看主页预览" 按钮暂藏 (旧切图规则废弃, 等新规则) */}
                 <a href={url} download={`festival-home-${ci + 1}.png`} className="rounded-full bg-white/10 px-3 py-1.5 text-xs text-white/80 transition hover:bg-white/20 hover:text-white">下载</a>
                 {total > 1 && (
                   <>
@@ -3293,7 +3629,7 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
                 )}
               </div>
             </div>
-            <div className="flex min-h-0 flex-1 items-center justify-center px-4 pb-4">
+            <div className="relative flex min-h-0 flex-1 items-center justify-center px-4 pb-4">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src={url} alt="" className="max-h-full max-w-full object-contain" onClick={(e) => e.stopPropagation()} />
             </div>
@@ -3308,9 +3644,9 @@ export default function FestivalHomePanel({ moduleName: _moduleName, davinciLogg
 // ── 节日主页·当前 batch 展示 (右侧预览区) ──
 //
 // 跟节日麻将的 active 体系数据流分离, 但 UI 体验对齐:
-//   - 网格 (3 列 × N 行, 每张 1:2 竖向)
+//   - 网格 (2 列 × N 行, 每张 4:5 竖向)
 //   - 单选 / 全选 (作用范围: 当前 batch 所有完成的子图)
-//   - 翻页 (按 task 翻页, 一页 1 个 task = 3 张子图)
+//   - 翻页 (按 task 翻页, 一页 1 个 task = 2 张子图)
 //   - 双击大图 (在 FestivalHomeLightbox 里渲染)
 //   - 右下角"草图调整"按钮 (P0 阶段是占位, 接 fhPlaceSelected)
 function FestivalHomeActiveView(props: {
@@ -3324,12 +3660,20 @@ function FestivalHomeActiveView(props: {
   onDoubleClick: (url: string) => void;
   onPlace: () => void;
   onRetryTask: (batchId: string, taskId: string) => void;
+  composites: Map<string, { previewUrl?: string; loading: boolean; error?: string }>;
+  compositeOn: Set<string>;
+  onToggleComposite: (url: string) => void;
+  onExpand: (batchId: string, dir: FHDirection) => void;
 }) {
-  const { active, taskPage, onTaskPageChange, selected, onToggleSelect, onToggleAll, allUrls, onDoubleClick, onPlace, onRetryTask } = props;
+  // onToggleComposite 暂不解构 (合成预览按钮已暂藏, 旧切图规则废弃, 等新规则)
+  const { active, taskPage, onTaskPageChange, selected, onToggleSelect, onToggleAll, allUrls, onDoubleClick, onPlace, onRetryTask, composites, compositeOn, onExpand } = props;
 
-  const totalTasks = active.tasks.length;
+  // 主任务 (分页展示) 与 拓展任务 (下方堆叠展示) 分开.
+  const mainTasks = active.tasks.filter((t) => t.kind !== "expand");
+  const expandTasks = active.tasks.filter((t) => t.kind === "expand");
+  const totalTasks = mainTasks.length;
   const safeIdx = Math.min(Math.max(taskPage, 0), totalTasks - 1);
-  const currentTask = active.tasks[safeIdx];
+  const currentTask = mainTasks[safeIdx];
 
   const allDoneSelected = allUrls.length > 0 && allUrls.every((u) => selected.has(u));
 
@@ -3343,14 +3687,14 @@ function FestivalHomeActiveView(props: {
         </div>
       </div>
 
-      {/* 子图 grid - 一行 3 张 */}
+      {/* 子图 grid - 一行 2 张 (16:9 中线切半 → 左右两张 4:5 子图) */}
       <div className="overflow-y-auto rounded-lg p-2">
-        <div className="grid grid-cols-3 gap-2">
-          {[0, 1, 2].map((slot) => {
+        <div className="grid grid-cols-2 gap-2">
+          {[0, 1].map((slot) => {
             if (!currentTask) return null;
             if (currentTask.status === "failed" && slot === 0) {
               return (
-                <div key={slot} className="col-span-3 rounded-md border border-red-300 bg-red-50 p-3 text-center text-xs text-red-600">
+                <div key={slot} className="col-span-2 rounded-md border border-red-300 bg-red-50 p-3 text-center text-xs text-red-600">
                   <div className="mb-1 font-semibold">✗ 该组生图失败</div>
                   <div className="mb-2 opacity-70">{currentTask.error || "未知错误"}</div>
                   <button
@@ -3366,6 +3710,10 @@ function FestivalHomeActiveView(props: {
             if (currentTask.status === "failed") return null;
             const url = currentTask.savedUrls?.[slot];
             const isChecked = url ? selected.has(url) : false;
+            const compState = url ? composites.get(url) : undefined;
+            const isCompOn = url ? compositeOn.has(url) : false;
+            // 2026-06-01: 合成预览按钮已暂藏, 始终显示原图 (旧切图规则废弃, 等新规则)
+            const displayUrl = url;
             return (
               <div
                 key={slot}
@@ -3375,66 +3723,154 @@ function FestivalHomeActiveView(props: {
                 onClick={() => url && onToggleSelect(url)}
                 onDoubleClick={() => url && onDoubleClick(url)}
               >
-                <div className="relative w-full bg-slate-100" style={{ paddingBottom: "200%" /* 1:2 竖向 */ }}>
-                  {url ? (
+                <div className="relative w-full bg-slate-100" style={{ paddingBottom: "125%" /* 4:5 竖向 (= 子图原始比例) */ }}>
+                  {displayUrl ? (
                     /* eslint-disable-next-line @next/next/no-img-element */
-                    <img src={url} alt={`tile-${slot + 1}`} className="absolute inset-0 h-full w-full object-cover" draggable={false} />
+                    <img src={displayUrl} alt={`tile-${slot + 1}`} className="absolute inset-0 h-full w-full object-cover" draggable={false} />
                   ) : (
                     <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-[10px] text-slate-500">
                       <div className="h-5 w-5 animate-spin rounded-full border-2 border-blue-500 border-t-transparent" />
                       <span>生图中…</span>
                     </div>
                   )}
+                  {/* 合成模式 loading 罩 */}
+                  {url && isCompOn && compState?.loading && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-white/70 text-[10px] text-slate-600">
+                      <div className="h-5 w-5 animate-spin rounded-full border-2 border-blue-500 border-t-transparent" />
+                      <span>合成中…</span>
+                    </div>
+                  )}
+                  {/* 合成模式失败提示 */}
+                  {url && isCompOn && compState?.error && (
+                    <div className="absolute inset-x-0 bottom-0 z-10 bg-red-500/85 px-1.5 py-1 text-[10px] text-white" title={compState.error}>
+                      合成失败, 点切回
+                    </div>
+                  )}
                 </div>
                 {url && (
-                  <div className="absolute bottom-1 right-1 z-10 flex h-5 w-5 items-center justify-center rounded-full bg-white/90 shadow" onClick={(e) => { e.stopPropagation(); onToggleSelect(url); }}>
-                    {isChecked ? (
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#10b981" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
-                    ) : (
-                      <div className="h-3 w-3 rounded-full border border-slate-300" />
+                  <>
+                    {/* 「拓展此方向」: 用该子图的方向 (slotDirs[slot]) 再生成 2 张同方向图, 显示在下方拓展区. */}
+                    {currentTask.slotDirs?.[slot] && (
+                      <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); onExpand(active.id, currentTask.slotDirs![slot]!); }}
+                        title={`沿用「${currentTask.slotDirs[slot]!.name}」方向再生成 2 张`}
+                        className="absolute left-1 top-1 z-10 rounded-md bg-blue-600/90 px-1.5 py-0.5 text-[10px] font-medium text-white shadow transition hover:bg-blue-700"
+                      >
+                        拓展此方向
+                      </button>
                     )}
-                  </div>
+                    {/* 2026-06-01: 旧切图抠图规则 (softChromaKey + fill 拉伸) 效果差, 用户更新规则中,
+                        先把"看主页"合成预览按钮去掉. 新切图规则到位后再放出. */}
+                    <div className="absolute bottom-1 right-1 z-10 flex h-5 w-5 items-center justify-center rounded-full bg-white/90 shadow" onClick={(e) => { e.stopPropagation(); onToggleSelect(url); }}>
+                      {isChecked ? (
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#10b981" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
+                      ) : (
+                        <div className="h-3 w-3 rounded-full border border-slate-300" />
+                      )}
+                    </div>
+                  </>
                 )}
               </div>
             );
           })}
         </div>
+
+        {/* 拓展区: 「拓展此方向」生成的同方向图, 按方向堆叠在主网格下方 */}
+        {expandTasks.length > 0 && (
+          <div className="mt-3 space-y-3 border-t border-dashed border-slate-200 pt-3">
+            {expandTasks.map((et) => (
+              <div key={et.taskId}>
+                <div className="mb-1.5 flex items-center gap-1.5 px-0.5 text-[11px] text-slate-500">
+                  <span className="inline-flex items-center rounded bg-blue-50 px-1.5 py-0.5 font-medium text-blue-600">拓展</span>
+                  <span className="truncate">{et.sourceDirName || "同方向"} · 2 张</span>
+                </div>
+                {et.status === "failed" ? (
+                  <div className="rounded-md border border-red-300 bg-red-50 p-2 text-center text-[11px] text-red-600">
+                    <span className="mr-2">✗ 拓展生图失败</span>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); onRetryTask(active.id, et.taskId); }}
+                      className="rounded border border-red-400 bg-white px-2 py-0.5 font-medium text-red-700 hover:bg-red-100"
+                    >重试</button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2">
+                    {[0, 1].map((slot) => {
+                      const eurl = et.savedUrls?.[slot];
+                      const echecked = eurl ? selected.has(eurl) : false;
+                      return (
+                        <div
+                          key={slot}
+                          className={`relative cursor-pointer rounded-md overflow-hidden border-2 transition ${echecked ? "border-emerald-500 shadow shadow-emerald-200/50" : "border-slate-200 hover:border-blue-300"}`}
+                          onClick={() => eurl && onToggleSelect(eurl)}
+                          onDoubleClick={() => eurl && onDoubleClick(eurl)}
+                        >
+                          <div className="relative w-full bg-slate-100" style={{ paddingBottom: "125%" }}>
+                            {eurl ? (
+                              /* eslint-disable-next-line @next/next/no-img-element */
+                              <img src={eurl} alt={`expand-${slot + 1}`} className="absolute inset-0 h-full w-full object-cover" draggable={false} />
+                            ) : (
+                              <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-[10px] text-slate-500">
+                                <div className="h-5 w-5 animate-spin rounded-full border-2 border-blue-500 border-t-transparent" />
+                                <span>生图中…</span>
+                              </div>
+                            )}
+                          </div>
+                          {eurl && (
+                            <div className="absolute bottom-1 right-1 z-10 flex h-5 w-5 items-center justify-center rounded-full bg-white/90 shadow" onClick={(e) => { e.stopPropagation(); onToggleSelect(eurl); }}>
+                              {echecked ? (
+                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#10b981" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
+                              ) : (
+                                <div className="h-3 w-3 rounded-full border border-slate-300" />
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
-      {/* 操作栏 */}
-      <div className="flex items-center justify-between gap-3 border-t border-slate-100 px-3 py-2">
+      {/* 操作栏 - 翻页绝对居中 (复用节日麻将样式) */}
+      <div className="relative flex items-center justify-between gap-3 border-t border-slate-100 px-3 py-2">
         <div className="flex items-center gap-2">
+          <span className="text-xs text-slate-400">已选 {selected.size}</span>
           <button
             type="button"
             onClick={onToggleAll}
             disabled={allUrls.length === 0}
-            className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-700 transition hover:border-blue-300 hover:bg-blue-50 disabled:opacity-40"
+            className="text-xs font-medium text-blue-500 hover:text-blue-400 disabled:opacity-40 dark:text-blue-400 dark:hover:text-blue-300"
           >
             {allDoneSelected ? "取消全选" : "全选"}
           </button>
-          {totalTasks > 1 && (
-            <div className="flex items-center gap-1 text-xs text-slate-500">
-              <button
-                type="button"
-                disabled={safeIdx === 0}
-                onClick={() => onTaskPageChange(Math.max(0, safeIdx - 1))}
-                className="flex h-6 w-6 items-center justify-center rounded-full text-slate-500 transition hover:bg-slate-100 disabled:opacity-30"
-              >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6" /></svg>
-              </button>
-              <span>组 {safeIdx + 1} / {totalTasks}</span>
-              <button
-                type="button"
-                disabled={safeIdx >= totalTasks - 1}
-                onClick={() => onTaskPageChange(Math.min(totalTasks - 1, safeIdx + 1))}
-                className="flex h-6 w-6 items-center justify-center rounded-full text-slate-500 transition hover:bg-slate-100 disabled:opacity-30"
-              >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6" /></svg>
-              </button>
-            </div>
-          )}
-          <span className="text-xs text-slate-400">已选 {selected.size}</span>
         </div>
+        {totalTasks > 1 && (
+          <div className="pointer-events-none absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 items-center gap-2">
+            <button
+              type="button"
+              disabled={safeIdx === 0}
+              onClick={() => onTaskPageChange(Math.max(0, safeIdx - 1))}
+              className="pointer-events-auto flex h-6 w-6 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-100 hover:text-slate-600 disabled:opacity-30 dark:hover:bg-slate-700"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6" /></svg>
+            </button>
+            <span className="pointer-events-auto text-[11px] text-slate-400">{safeIdx + 1}/{totalTasks}</span>
+            <button
+              type="button"
+              disabled={safeIdx >= totalTasks - 1}
+              onClick={() => onTaskPageChange(Math.min(totalTasks - 1, safeIdx + 1))}
+              className="pointer-events-auto flex h-6 w-6 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-100 hover:text-slate-600 disabled:opacity-30 dark:hover:bg-slate-700"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6" /></svg>
+            </button>
+          </div>
+        )}
         <button
           type="button"
           onClick={onPlace}

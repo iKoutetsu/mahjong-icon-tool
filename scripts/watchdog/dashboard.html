@@ -124,6 +124,27 @@
     }
     .toast.show { opacity: 1; }
     small { color: #888; font-size: 11px; }
+    .visit-summary { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start; }
+    .stat {
+      background: rgba(255, 255, 255, 0.6);
+      border: 1px solid #d8c4a0;
+      border-radius: 10px;
+      padding: 12px 18px;
+      min-width: 118px;
+    }
+    .stat .num { font-size: 24px; font-weight: 800; color: #45641f; line-height: 1.1; }
+    .stat .lbl { font-size: 12px; color: #6a4d2a; margin-top: 4px; }
+    .bars { margin-top: 4px; }
+    .bar-row { display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 3px 0; }
+    .bar-row .d { width: 64px; color: #6a4d2a; flex: none; }
+    .bar-row .b { height: 13px; background: #7a9352; border-radius: 3px; min-width: 2px; }
+    .bar-row .c { color: #5a3a1c; }
+    .btn-inline {
+      width: auto;
+      padding: 6px 14px;
+      font-size: 12px;
+    }
+    .btn-inline.active { background: #45641f; color: #fff; }
   </style>
 </head>
 <body>
@@ -152,6 +173,24 @@
       </table>
     </div>
   </div>
+
+  <div class="row" style="grid-template-columns: 1fr; margin-top: 24px;">
+    <div class="card">
+      <div class="section-title" style="margin-top:0; display:flex; align-items:center; justify-content:space-between;">
+        <span>访客记录 <small>仅本机可见</small></span>
+        <button id="btn-visits-toggle" class="btn-inline" onclick="toggleVisitDetail()">展开详细</button>
+      </div>
+      <div id="visitSummary" class="visit-summary"><div class="empty">加载中...</div></div>
+      <div id="visitDetailWrap" style="display:none; margin-top:20px;">
+        <div class="section-title">访问明细 <small>最近 300 条</small></div>
+        <table id="visitDetail">
+          <thead><tr><th style="width:150px">时间</th><th style="width:140px">IP</th><th style="width:90px">页面</th><th>设备 / 浏览器</th></tr></thead>
+          <tbody><tr><td colspan="4" class="empty">暂无</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
 
   <script>
@@ -303,8 +342,104 @@
       }
     }
 
+    let visitDetailOpen = false;
+    let trendRange = 7; // 趋势图当前范围: 7 或 30
+    let lastVisitData = null;
+
+    async function refreshVisits() {
+      try {
+        const r = await fetch('/api/visits');
+        if (!r.ok) return;
+        renderVisits(await r.json());
+      } catch (e) { /* 监控台自身没响应时忽略 */ }
+    }
+
+    function setTrendRange(n) {
+      trendRange = n;
+      if (lastVisitData) renderVisits(lastVisitData);
+    }
+
+    function renderVisits(d) {
+      lastVisitData = d;
+      const s = d.summary || {};
+      const sum = document.getElementById('visitSummary');
+      const perDay = trendRange === 30 ? (s.perDay30 || []) : (s.perDay || []);
+      const maxDay = Math.max(1, ...perDay.map(x => x.count));
+      const barMax = trendRange === 30 ? 200 : 220;
+      const bars = perDay.map(x => `
+        <div class="bar-row">
+          <span class="d">${x.date.slice(5)}</span>
+          <span class="b" style="width:${Math.round(x.count / maxDay * barMax)}px"></span>
+          <span class="c">${x.count}</span>
+        </div>`).join('');
+      const tops = (s.topIps || []).slice(0, 6).map(t =>
+        `<div class="bar-row"><span class="d" style="width:140px">${escapeHtml(t.ip)}</span><span class="c">${t.count} 次 · ${shortTime(t.last)}</span></div>`
+      ).join('') || '<div class="empty">暂无</div>';
+
+      const tabBtn = (n, label) =>
+        `<button class="btn-inline${trendRange === n ? ' active' : ''}" onclick="setTrendRange(${n})">${label}</button>`;
+
+      sum.innerHTML = `
+        <div class="stat"><div class="num">${s.todayVisits || 0}</div><div class="lbl">今日访问</div></div>
+        <div class="stat"><div class="num">${s.todayUniqueIps || 0}</div><div class="lbl">今日独立访客</div></div>
+        <div class="stat"><div class="num">${s.last30Visits || 0}</div><div class="lbl">近30天访问</div></div>
+        <div class="stat"><div class="num">${s.last30UniqueIps || 0}</div><div class="lbl">近30天独立访客</div></div>
+        <div class="stat"><div class="num">${s.totalVisits || 0}</div><div class="lbl">累计访问</div></div>
+        <div class="stat"><div class="num">${s.windowUniqueIps || 0}</div><div class="lbl">近${s.windowVisits || 0}条独立IP</div></div>
+        <div style="flex-basis:100%"></div>
+        <div style="flex:1; min-width:280px">
+          <div class="section-title" style="margin-top:8px; display:flex; align-items:center; gap:8px;">
+            <span>访问量趋势</span>
+            <span style="display:flex; gap:6px; margin-left:auto;">${tabBtn(7, '近7天')}${tabBtn(30, '近30天')}</span>
+          </div>
+          <div class="bars">${bars}</div>
+        </div>
+        <div style="flex:1; min-width:280px">
+          <div class="section-title" style="margin-top:8px">访问最多的 IP</div>
+          <div class="bars">${tops}</div>
+        </div>
+      `;
+
+      const tb = document.querySelector('#visitDetail tbody');
+      const detail = d.detail || [];
+      tb.innerHTML = detail.length === 0
+        ? '<tr><td colspan="4" class="empty">暂无</td></tr>'
+        : detail.map(v => `
+            <tr>
+              <td>${shortTime(v.ts)}</td>
+              <td>${escapeHtml(v.ip)}</td>
+              <td>${escapeHtml(v.path)}</td>
+              <td><small>${escapeHtml(uaShort(v.ua))}</small></td>
+            </tr>`).join('');
+    }
+
+    function uaShort(ua) {
+      if (!ua) return '';
+      const os = /Windows NT 10/.test(ua) ? 'Win10/11'
+        : /Windows/.test(ua) ? 'Windows'
+        : /Mac OS X|Macintosh/.test(ua) ? 'Mac'
+        : /Android/.test(ua) ? 'Android'
+        : /iPhone|iPad/.test(ua) ? 'iOS'
+        : /Linux/.test(ua) ? 'Linux' : '';
+      const br = /Edg\//.test(ua) ? 'Edge'
+        : /OPR\/|Opera/.test(ua) ? 'Opera'
+        : /Firefox\//.test(ua) ? 'Firefox'
+        : /Chrome\//.test(ua) ? 'Chrome'
+        : /Safari\//.test(ua) ? 'Safari' : '';
+      const tag = [os, br].filter(Boolean).join(' / ');
+      return tag || ua.slice(0, 60);
+    }
+
+    function toggleVisitDetail() {
+      visitDetailOpen = !visitDetailOpen;
+      document.getElementById('visitDetailWrap').style.display = visitDetailOpen ? 'block' : 'none';
+      document.getElementById('btn-visits-toggle').textContent = visitDetailOpen ? '收起详细' : '展开详细';
+    }
+
     refresh();
     setInterval(refresh, 5000);
+    refreshVisits();
+    setInterval(refreshVisits, 10000);
   </script>
 </body>
 </html>

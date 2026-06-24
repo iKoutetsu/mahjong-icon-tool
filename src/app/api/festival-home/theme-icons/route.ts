@@ -235,7 +235,7 @@ async function analyzeTheme(
 
 async function createNanoProTask(
   prompt: string,
-  aspectRatio: "1:1" | "3:2",
+  aspectRatio: "1:1" | "3:2" | "16:9",
   davinciApiKey?: string,
 ) {
   const refImage = await getReferenceImageInput();

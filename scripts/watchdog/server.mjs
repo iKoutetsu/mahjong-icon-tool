@@ -38,6 +38,11 @@ const STATE_FILE = path.join(LOG_DIR, "watchdog-state.json");
 const HISTORY_SIZE = 100;
 const RESTART_HISTORY_SIZE = 50;
 
+// ─── 访客记录 ────────────────────────────────────────────────────────────────
+const VISITS_FILE = path.join(LOG_DIR, "visits.jsonl");
+const VISITS_MEM_CAP = 5000; // 内存里只保留最近这么多条
+const VISITS_TRIM_THRESHOLD = 20000; // 文件超过这么多行就裁剪回内存窗口
+
 // ─── 状态 ──────────────────────────────────────────────────────────────────
 const state = {
   startedAt: new Date().toISOString(),
@@ -49,6 +54,10 @@ const state = {
   checkHistory: [], // ring buffer
   restartHistory: [], // ring buffer
 };
+
+// 访客数据 (与 state 解耦, 不写进 watchdog-state.json)
+let visits = []; // 最近 VISITS_MEM_CAP 条, 旧的在前
+let visitsTotal = 0; // 累计总数 (含已被裁剪出内存的)
 
 // ─── 工具 ──────────────────────────────────────────────────────────────────
 async function ensureLogDir() {
@@ -99,6 +108,158 @@ async function log(line) {
 function pushBounded(arr, item, max) {
   arr.push(item);
   if (arr.length > max) arr.shift();
+}
+
+// ─── 访客记录: 存储 / 读取 / 汇总 ──────────────────────────────────────────
+async function loadVisits() {
+  try {
+    const txt = await fs.readFile(VISITS_FILE, "utf8");
+    const lines = txt.split("\n").filter((l) => l.trim());
+    visitsTotal = lines.length;
+    visits = lines
+      .slice(-VISITS_MEM_CAP)
+      .map((l) => {
+        try {
+          return JSON.parse(l);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+  } catch {
+    visits = [];
+    visitsTotal = 0;
+  }
+}
+
+async function recordVisit(rec) {
+  visits.push(rec);
+  if (visits.length > VISITS_MEM_CAP) visits.shift();
+  visitsTotal += 1;
+  try {
+    await fs.appendFile(VISITS_FILE, JSON.stringify(rec) + "\n");
+  } catch (e) {
+    process.stderr.write(`[watchdog] recordVisit 写入失败: ${e.message}\n`);
+  }
+  // 文件无限增长保护: 超阈值就用内存窗口重写一遍
+  if (visitsTotal > VISITS_TRIM_THRESHOLD) {
+    try {
+      await fs.writeFile(
+        VISITS_FILE,
+        visits.map((v) => JSON.stringify(v)).join("\n") + "\n",
+      );
+      visitsTotal = visits.length;
+    } catch {
+      // 裁剪失败无所谓, 下次再试
+    }
+  }
+}
+
+function localDateStr(d) {
+  const x = new Date(d);
+  return (
+    x.getFullYear() +
+    "-" +
+    String(x.getMonth() + 1).padStart(2, "0") +
+    "-" +
+    String(x.getDate()).padStart(2, "0")
+  );
+}
+
+function buildVisitsSummary() {
+  const today = localDateStr(Date.now());
+
+  // 近 30 天的日期串 (旧→新), 顺带派生近 7 天
+  const days30 = [];
+  for (let i = 29; i >= 0; i--) {
+    const dt = new Date();
+    dt.setDate(dt.getDate() - i);
+    days30.push(localDateStr(dt));
+  }
+  const set30 = new Set(days30);
+
+  let todayVisits = 0;
+  let last30Visits = 0;
+  const todayIps = new Set();
+  const last30Ips = new Set();
+  const ipCount = new Map();
+  const ipLast = new Map();
+  const perDayMap = new Map();
+
+  for (const v of visits) {
+    const d = localDateStr(v.ts);
+    perDayMap.set(d, (perDayMap.get(d) || 0) + 1);
+    const hasIp = v.ip && v.ip !== "unknown";
+    if (hasIp) {
+      ipCount.set(v.ip, (ipCount.get(v.ip) || 0) + 1);
+      const prev = ipLast.get(v.ip);
+      if (!prev || v.ts > prev) ipLast.set(v.ip, v.ts);
+    }
+    if (d === today) {
+      todayVisits += 1;
+      if (hasIp) todayIps.add(v.ip);
+    }
+    if (set30.has(d)) {
+      last30Visits += 1;
+      if (hasIp) last30Ips.add(v.ip);
+    }
+  }
+
+  const perDay30 = days30.map((ds) => ({ date: ds, count: perDayMap.get(ds) || 0 }));
+  const perDay = perDay30.slice(-7);
+
+  const topIps = [...ipCount.entries()]
+    .map(([ip, count]) => ({ ip, count, last: ipLast.get(ip) }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 10);
+
+  return {
+    today,
+    todayVisits,
+    todayUniqueIps: todayIps.size,
+    last30Visits,
+    last30UniqueIps: last30Ips.size,
+    totalVisits: visitsTotal,
+    windowVisits: visits.length,
+    windowUniqueIps: ipCount.size,
+    perDay,
+    perDay30,
+    topIps,
+  };
+}
+
+// 仅允许本机访问 (访客接口的读写都锁死 localhost)
+function isLocalRequest(req) {
+  const ra = req.socket?.remoteAddress || "";
+  return (
+    ra === "127.0.0.1" ||
+    ra === "::1" ||
+    ra === "::ffff:127.0.0.1"
+  );
+}
+
+function readJsonBody(req, limit = 64 * 1024) {
+  return new Promise((resolve) => {
+    let data = "";
+    let aborted = false;
+    req.on("data", (c) => {
+      data += c;
+      if (data.length > limit) {
+        aborted = true;
+        req.destroy();
+        resolve(null);
+      }
+    });
+    req.on("end", () => {
+      if (aborted) return;
+      try {
+        resolve(JSON.parse(data || "{}"));
+      } catch {
+        resolve(null);
+      }
+    });
+    req.on("error", () => resolve(null));
+  });
 }
 
 function getLanIPs() {
@@ -339,6 +500,48 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // ─── 访客上报 (仅本机, 由主站 middleware 调用) ───────────────────────
+    if (req.method === "POST" && url === "/api/visit") {
+      if (!isLocalRequest(req)) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end('{"ok":false,"error":"forbidden"}');
+        return;
+      }
+      const body = await readJsonBody(req);
+      if (!body) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end('{"ok":false}');
+        return;
+      }
+      const rec = {
+        ts: new Date().toISOString(),
+        ip: String(body.ip || "unknown").slice(0, 64),
+        path: String(body.path || "").slice(0, 256),
+        ua: String(body.ua || "").slice(0, 512),
+      };
+      await recordVisit(rec);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"ok":true}');
+      return;
+    }
+
+    // ─── 访客记录查询 (仅本机可看) ───────────────────────────────────────
+    if (req.method === "GET" && url === "/api/visits") {
+      if (!isLocalRequest(req)) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end('{"ok":false,"error":"forbidden"}');
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          summary: buildVisitsSummary(),
+          detail: visits.slice(-300).reverse(),
+        }),
+      );
+      return;
+    }
+
     if (req.method === "POST" && url === "/api/check-now") {
       const r = await performHealthCheck();
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -371,6 +574,7 @@ const server = http.createServer(async (req, res) => {
 // ─── 启动 ──────────────────────────────────────────────────────────────────
 await ensureLogDir();
 await loadState();
+await loadVisits();
 await loadDashboard();
 
 server.listen(PORT, "0.0.0.0", () => {

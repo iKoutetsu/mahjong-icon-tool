@@ -16,6 +16,7 @@
     "prod:start": "pm2 start ecosystem.config.cjs --only design-ref-studio-prod --update-env",
     "prod:stop": "pm2 delete design-ref-studio-prod",
     "prod:restart": "pm2 reload design-ref-studio-prod --update-env",
+    "prod:rebuild": "powershell -ExecutionPolicy Bypass -File ./scripts/safe-rebuild.ps1",
     "prod:logs": "pm2 logs design-ref-studio-prod --lines 120",
     "prod:status": "pm2 status",
     "health:check": "powershell -ExecutionPolicy Bypass -File ./scripts/health-check.ps1"

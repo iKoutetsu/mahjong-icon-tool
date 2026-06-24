@@ -136,7 +136,7 @@ export async function createNanoProTaskWithRef(
   refMime: string,
   refFilename: string,
   prompt: string,
-  aspectRatio: "1:1" | "3:2",
+  aspectRatio: "1:1" | "3:2" | "16:9",
   resolution: "1K" | "2K",
   davinciApiKey?: string,
 ) {

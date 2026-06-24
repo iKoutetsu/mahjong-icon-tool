@@ -224,7 +224,7 @@ async function analyzeTheme(
 
 async function createNanoProTask(
   prompt: string,
-  aspectRatio: "1:1" | "3:2",
+  aspectRatio: "1:1" | "3:2" | "16:9",
   davinciApiKey?: string,
 ) {
   const refImage = await getReferenceImageInput();
@@ -299,7 +299,7 @@ async function pollTask(
     if (onProgress) {
       const ratio = Math.min(pollCount / maxPolls, 0.95);
       const p = Math.round(progressMin + (progressMax - progressMin) * ratio);
-      onProgress(p, "Nano-Pro 生图中…");
+      onProgress(p, "正在生图");
     }
 
     if (d.status === "completed") {
@@ -422,19 +422,19 @@ async function generateOneImage(
   progressMin = 0,
   progressMax = 100,
 ): Promise<{ original: string; tiles: TilePair[] }> {
-  onProgress?.(progressMin, "提交生图任务…");
+  onProgress?.(progressMin, "正在生图");
   const taskId = await createNanoProTask(prompt, getSheetAspectRatio(iconCount), davinciApiKey);
   const taskSubmitP = progressMin + Math.round((progressMax - progressMin) * 0.05);
-  onProgress?.(taskSubmitP, "Nano-Pro 生图中…");
+  onProgress?.(taskSubmitP, "正在生图");
 
   const pollMax = progressMin + Math.round((progressMax - progressMin) * 0.55);
   const urls = await pollTask(taskId, davinciApiKey, onProgress, taskSubmitP, pollMax, 300000);
   if (!urls.length) throw new Error("Nano-Pro 未返回图片");
 
-  onProgress?.(pollMax, "下载保存原图…");
+  onProgress?.(pollMax, "即将完成");
   const original = await downloadAndSave(urls[0], taskId, davinciApiKey);
 
-  onProgress?.(pollMax + 2, "切分图标中…");
+  onProgress?.(pollMax + 2, "即将完成");
   const cols = iconCount > 9 ? 5 : 3;
   const rows = iconCount > 9 ? Math.ceil(iconCount / 5) : 3;
   const tilePaths = await splitSheetIntoTiles(original, cols, rows);
@@ -444,13 +444,13 @@ async function generateOneImage(
   const tiles: TilePair[] = [];
   for (let i = 0; i < tilePaths.length; i++) {
     const pct = cutStartP + Math.round(((cutEndP - cutStartP) * (i + 1)) / tilePaths.length);
-    onProgress?.(pct, `智能抠图 ${i + 1}/${tilePaths.length}…`);
+    onProgress?.(pct, "即将完成");
     const rawCutout = await removeBackground(tilePaths[i], davinciApiKey);
     const cutout = rawCutout ? await trimToContent(rawCutout) : undefined;
     tiles.push({ original: tilePaths[i], cutout: cutout ?? undefined });
   }
 
-  onProgress?.(progressMax, "图片已保存");
+  onProgress?.(progressMax, "即将完成");
   return { original, tiles };
 }
 
@@ -515,15 +515,15 @@ export async function POST(req: NextRequest) {
         if (requestedElements.length > 0) {
           elements = requestedElements;
           console.log(`[POST] 使用外部传入关键词: ${elements.length} 个`);
-          send("progress", { percent: 25, label: "使用链路规划好的关键词" });
+          send("progress", { percent: 25, label: "分析主题" });
         } else {
           const cached = keywordCache.get(normalizedTheme);
           if (cached && Date.now() - cached.ts < KEYWORD_CACHE_TTL && cached.elements.length >= totalElements) {
             elements = cached.elements.slice(0, totalElements);
             console.log(`[POST] 命中关键词缓存: 复用 ${elements.length} 个`);
-            send("progress", { percent: 25, label: "复用上次关键词（跳过拆分）" });
+            send("progress", { percent: 25, label: "分析主题" });
           } else {
-            send("progress", { percent: 5, label: `分析主题 · 拆分 ${totalElements} 个关键词…` });
+            send("progress", { percent: 5, label: "分析主题" });
             const result = await analyzeTheme(normalizedTheme, apiKey, previousElements, totalElements);
             elements = result.elements;
             keywordCache.set(normalizedTheme, { elements, ts: Date.now() });
@@ -548,15 +548,10 @@ export async function POST(req: NextRequest) {
         const useRawPrompt = rawPrompt.trim().length > 0;
         const firstPrompt = useRawPrompt ? rawPrompt.trim() : buildThemeIconPrompt(normalizedTheme, elementBatches[0], extraPrompt);
 
-        send("progress", {
-          percent: 30,
-          label: singleSheetMode
-            ? `已整理 ${elements.length} 个图标为单张整版输出`
-            : `已拆分 ${elementBatches.length} 组关键词`,
-        });
-        send("progress", { percent: 35, label: "准备参考图…" });
+        send("progress", { percent: 30, label: "分析主题" });
+        send("progress", { percent: 35, label: "分析主题" });
         await getRefImage();
-        send("progress", { percent: 42, label: "参考图就绪" });
+        send("progress", { percent: 42, label: "分析主题" });
 
         // ── Step 3: Generate images (partial success allowed) ──
         const imgProgressArr = new Array(totalImages).fill(45);
@@ -583,12 +578,7 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        send("progress", {
-          percent: 45,
-          label: singleSheetMode
-            ? `开始生成 1 张图片（包含 ${elements.length} 个图标）…`
-            : `开始生成 ${totalImages} 张图片（每张 9 个图标）…`,
-        });
+        send("progress", { percent: 45, label: "正在生图" });
 
         const settled = await Promise.allSettled(imagePromises);
         const results: { original: string; tiles: TilePair[] }[] = [];
@@ -623,7 +613,7 @@ export async function POST(req: NextRequest) {
           console.log(`[POST] 全部成功: ${results.length} 张，清除关键词缓存`);
         }
 
-        send("progress", { percent: 95, label: warning ? `${results.length} 张已保存` : "所有图片已保存" });
+        send("progress", { percent: 95, label: "即将完成" });
 
         send("result", {
           theme: normalizedTheme,
